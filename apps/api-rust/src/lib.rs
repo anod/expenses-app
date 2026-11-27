@@ -1,6 +1,7 @@
 pub mod jsfmt;
 pub mod jsparse;
 pub mod jsval;
+pub mod schemas;
 pub mod zod;
 
 pub mod migrations_embedded {

@@ -38,7 +38,7 @@ pub enum NumCheck {
 }
 
 /// `schema.nullable().optional()`
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Maybe<T> {
     Undefined,
     Null,
