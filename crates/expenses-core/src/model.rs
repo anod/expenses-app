@@ -13,10 +13,15 @@ pub enum Channel {
 impl TryFrom<String> for Channel {
     type Error = &'static str;
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        if s == "bank" { Ok(Self::Bank) }
-        else if let Some(id) = s.strip_prefix("cc:") { Ok(Self::Card(id.into())) }
-        else if let Some(id) = s.strip_prefix("savings:") { Ok(Self::Savings(id.into())) }
-        else { Err("expected bank, cc:<cardId> or savings:<potId>") }
+        if s == "bank" {
+            Ok(Self::Bank)
+        } else if let Some(id) = s.strip_prefix("cc:") {
+            Ok(Self::Card(id.into()))
+        } else if let Some(id) = s.strip_prefix("savings:") {
+            Ok(Self::Savings(id.into()))
+        } else {
+            Err("expected bank, cc:<cardId> or savings:<potId>")
+        }
     }
 }
 impl From<Channel> for String {
@@ -35,7 +40,9 @@ impl std::fmt::Display for Channel {
 }
 impl std::str::FromStr for Channel {
     type Err = &'static str;
-    fn from_str(s: &str) -> Result<Self, Self::Err> { s.to_owned().try_into() }
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.to_owned().try_into()
+    }
 }
 
 #[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
@@ -47,7 +54,10 @@ pub struct Account {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum CardMode { Credit, Debit }
+pub enum CardMode {
+    Credit,
+    Debit,
+}
 
 #[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,7 +74,9 @@ pub struct CreditCard {
 }
 
 impl CreditCard {
-    pub fn is_debit(&self) -> bool { self.mode == Some(CardMode::Debit) }
+    pub fn is_debit(&self) -> bool {
+        self.mode == Some(CardMode::Debit)
+    }
 }
 
 #[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
@@ -78,13 +90,26 @@ pub struct SavingsPot {
 
 #[derive(PartialEq, Clone, Copy, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum MonthEndPolicy { #[default] Clamp }
+pub enum MonthEndPolicy {
+    #[default]
+    Clamp,
+}
 
 #[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum Cadence {
-    Monthly { day: u32, #[serde(default)] month_end_policy: MonthEndPolicy },
-    Weekly { day_of_week: u32 },
+    Monthly {
+        day: u32,
+        #[serde(default)]
+        month_end_policy: MonthEndPolicy,
+    },
+    Weekly {
+        day_of_week: u32,
+    },
     MonthlyPrediction,
 }
 
@@ -107,7 +132,10 @@ pub struct RecurringTemplate {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum EntryStatus { Pending, Cleared }
+pub enum EntryStatus {
+    Pending,
+    Cleared,
+}
 
 #[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,7 +152,9 @@ pub struct LedgerEntry {
     pub occurrence_key: Option<String>,
 }
 
-pub fn occurrence_key_of(id: &str, date: IsoDate) -> String { format!("{id}@{date}") }
+pub fn occurrence_key_of(id: &str, date: IsoDate) -> String {
+    format!("{id}@{date}")
+}
 
 #[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,7 +187,9 @@ pub struct ForecastPeriod {
 }
 
 #[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
-pub enum Currency { ILS }
+pub enum Currency {
+    ILS,
+}
 
 #[derive(PartialEq, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -177,16 +209,27 @@ pub struct Settings {
 impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Settings")
-            .field("threshold", &self.threshold).field("timezone", &self.timezone)
-            .field("horizon_months", &self.horizon_months).field("currency", &self.currency)
-            .field("workbook_url", &self.workbook_url.as_ref().map(|_| "[REDACTED]"))
-            .field("esop_stock_symbol", &self.esop_stock_symbol).field("esop_fx_symbol", &self.esop_fx_symbol)
-            .field("spending_budget", &self.spending_budget).finish()
+            .field("threshold", &self.threshold)
+            .field("timezone", &self.timezone)
+            .field("horizon_months", &self.horizon_months)
+            .field("currency", &self.currency)
+            .field(
+                "workbook_url",
+                &self.workbook_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("esop_stock_symbol", &self.esop_stock_symbol)
+            .field("esop_fx_symbol", &self.esop_fx_symbol)
+            .field("spending_budget", &self.spending_budget)
+            .finish()
     }
 }
 
 #[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ChargeSource {
     SpendingBudget,
     Ledger {
@@ -225,7 +268,11 @@ pub struct DailyProjection {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ForecastStatus { Safe, Warning, Breach }
+pub enum ForecastStatus {
+    Safe,
+    Warning,
+    Breach,
+}
 
 #[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -267,7 +314,7 @@ pub struct PotForecast {
     pub days: Vec<PotDailyBalance>,
 }
 
-#[derive(PartialEq, Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
 pub struct ForecastInput {
     pub templates: Vec<RecurringTemplate>,
     pub persisted: Vec<LedgerEntry>,
