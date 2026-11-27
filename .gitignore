@@ -26,6 +26,9 @@ build/
 out/
 *.tsbuildinfo
 
+# Rust
+/target/
+
 # Angular
 .angular/
 apps/web/.angular/
