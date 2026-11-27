@@ -1,0 +1,245 @@
+use chrono::{SecondsFormat, Utc};
+use indexmap::IndexMap;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, sync::LazyLock};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RawCellValue { Text(String), Number(f64), Bool(bool), Null }
+pub type Rows = Vec<Vec<RawCellValue>>;
+
+impl RawCellValue {
+    pub(crate) fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Text(s) => s.into(),
+            Self::Number(n) => n.to_string().into(),
+            Self::Bool(b) => if *b { "true" } else { "false" }.into(),
+            Self::Null => "".into(),
+        }
+    }
+}
+
+pub(crate) fn js_number(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if text.is_empty() { return Some(0.0); }
+    for (prefix, radix) in [("0x", 16), ("0X", 16), ("0b", 2), ("0B", 2), ("0o", 8), ("0O", 8)] {
+        if let Some(digits) = text.strip_prefix(prefix) {
+            if digits.is_empty() { return None; }
+            return digits.chars().try_fold(0.0, |v, c| Some(v * f64::from(radix) + f64::from(c.to_digit(radix)?)));
+        }
+    }
+    text.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawUsedRange {
+    pub address: String,
+    pub row_count: usize,
+    pub column_count: usize,
+    pub values: Rows,
+    pub formulas: Option<Rows>,
+    pub number_format: Option<Vec<Vec<String>>>,
+    pub text: Option<Rows>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbookInfo {
+    pub name: String,
+    pub worksheet: String,
+    pub last_modified_date_time: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawWorkbookDump { pub workbook: WorkbookInfo, pub used_range: RawUsedRange }
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbookCurrency {
+    pub code: Option<String>,
+    pub symbol: Option<String>,
+    pub locale: Option<String>,
+    pub raw_format: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbookMeta {
+    #[serde(flatten)]
+    pub info: WorkbookInfo,
+    pub range: String,
+    pub row_count: usize,
+    pub column_count: usize,
+    pub fetched_at: String,
+    pub currency: WorkbookCurrency,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonthColumn { pub key: String, pub label: String, pub column_index: usize }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AmountCell {
+    pub row_index: usize,
+    pub column_index: usize,
+    pub value: Option<f64>,
+    pub is_formula: bool,
+    pub formula: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RowKind { Balance, Expense, Derived }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpenseRow {
+    pub row_index: usize,
+    pub source: String,
+    pub day: Option<f64>,
+    pub label: String,
+    pub label_trimmed: String,
+    pub kind: RowKind,
+    pub amounts: IndexMap<String, AmountCell>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbookSnapshot {
+    pub workbook: WorkbookMeta,
+    pub months: Vec<MonthColumn>,
+    pub balance_row: Option<ExpenseRow>,
+    pub rows: Vec<ExpenseRow>,
+    pub warnings: Vec<String>,
+}
+
+pub(crate) const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+pub fn normalize_month_label(label: &str) -> String {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]{1,2})[-\s]([A-Za-z]{3})[-\s]([0-9]{2,4})$").unwrap());
+    if let Some(m) = LABEL.captures(label.trim()) {
+        if let Some(month) = MONTHS.iter().position(|name| name.eq_ignore_ascii_case(&m[2])) {
+            let day = m[1].parse::<u32>().unwrap();
+            let mut year = m[3].parse::<u32>().unwrap();
+            if year < 100 { year += 2000; }
+            return format!("{year}-{:02}-{day:02}", month + 1);
+        }
+    }
+    label.to_owned()
+}
+
+pub fn parse_description(description: &str) -> (&str, &str) {
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[([^\]]+)\]\s+([^\r\n\x{2028}\x{2029}]*)$").unwrap());
+    if let Some(m) = PREFIX.captures(description) {
+        (m.get(1).unwrap().as_str(), m.get(2).unwrap().as_str())
+    } else { ("", description) }
+}
+
+pub fn parse_currency_format(format: Option<&str>) -> WorkbookCurrency {
+    static CURRENCY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\$([^\]\-]+)(?:-([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*))?\]").unwrap());
+    const SYMBOLS: [(&str, &str); 6] = [("ILS", "₪"), ("USD", "$"), ("EUR", "€"), ("GBP", "£"), ("RUB", "₽"), ("JPY", "¥")];
+    let mut currency = WorkbookCurrency { raw_format: format.map(str::to_owned), ..Default::default() };
+    if let Some(m) = format.and_then(|s| CURRENCY.captures(s)) {
+        let token = m[1].trim();
+        currency.locale = m.get(2).map(|s| s.as_str().to_owned());
+        if let Some((code, symbol)) = SYMBOLS.iter().find(|(code, symbol)| *symbol == token || code.eq_ignore_ascii_case(token)) {
+            currency.code = Some((*code).into());
+            currency.symbol = Some((*symbol).into());
+        } else if token.len() == 3 && token.bytes().all(|c| c.is_ascii_alphabetic()) {
+            currency.code = Some(token.to_ascii_uppercase());
+        } else if !token.is_empty() { currency.symbol = Some(token.into()); }
+    }
+    currency
+}
+
+fn amount(cell: Option<&RawCellValue>) -> Option<f64> {
+    match cell? {
+        RawCellValue::Number(n) => Some(*n),
+        RawCellValue::Text(s) if !s.trim().is_empty() => {
+            let clean: String = s.chars().filter(|c| !c.is_whitespace() && !",₪$€£¥".contains(*c)).collect();
+            if let Some(s) = clean.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                js_number(&format!("-{s}"))
+            } else { js_number(&clean) }
+        }
+        _ => None,
+    }
+}
+
+fn label(cell: Option<&RawCellValue>) -> String {
+    cell.map(RawCellValue::text).filter(|s| !s.trim().is_empty()).unwrap_or_default().into_owned()
+}
+
+fn balance_index(range: &RawUsedRange, months: &[MonthColumn]) -> Option<usize> {
+    static SUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^=SUM\s*\(").unwrap());
+    if let Some(formulas) = &range.formulas {
+        if !months.is_empty() {
+            for (i, row) in formulas.iter().enumerate().skip(1) {
+                let count = months.iter().filter(|m| matches!(row.get(m.column_index), Some(RawCellValue::Text(s)) if SUM.is_match(s))).count();
+                if count >= months.len().div_ceil(2) { return Some(i); }
+            }
+        }
+    }
+    range.values.iter().enumerate().skip(1).find_map(|(i, row)| {
+        matches!(label(row.get(2)).trim().to_lowercase().as_str(), "счет" | "balance" | "итого" | "total").then_some(i)
+    })
+}
+
+fn detect_currency(row: Option<&Vec<String>>, months: &[MonthColumn]) -> WorkbookCurrency {
+    let Some(row) = row else { return WorkbookCurrency::default(); };
+    for month in months {
+        let parsed = parse_currency_format(row.get(month.column_index).map(String::as_str));
+        if parsed.code.is_some() || parsed.symbol.is_some() { return parsed; }
+    }
+    WorkbookCurrency { raw_format: row.get(3).cloned(), ..Default::default() }
+}
+
+pub fn parse_workbook_dump(dump: &RawWorkbookDump, fetched_at: Option<&str>) -> WorkbookSnapshot {
+    let range = &dump.used_range;
+    let mut snapshot = WorkbookSnapshot {
+        workbook: WorkbookMeta {
+            info: dump.workbook.clone(), range: range.address.clone(), row_count: range.row_count,
+            column_count: range.column_count,
+            fetched_at: fetched_at.map(str::to_owned).unwrap_or_else(|| Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
+            currency: WorkbookCurrency::default(),
+        },
+        months: Vec::new(), balance_row: None, rows: Vec::new(), warnings: Vec::new(),
+    };
+    let Some(header) = range.values.first() else {
+        snapshot.warnings.push("usedRange.values is empty".into());
+        return snapshot;
+    };
+    for (column_index, cell) in header.iter().enumerate().skip(3) {
+        let label = cell.text().trim().to_owned();
+        if !label.is_empty() { snapshot.months.push(MonthColumn { column_index, key: normalize_month_label(&label), label }); }
+    }
+    if snapshot.months.is_empty() { snapshot.warnings.push("No month columns detected in header row".into()); }
+    let balance = balance_index(range, &snapshot.months);
+    if balance.is_none() { snapshot.warnings.push("Balance row could not be detected".into()); }
+    let currency = detect_currency(balance.and_then(|i| range.number_format.as_ref()?.get(i)), &snapshot.months);
+    if currency.code.is_none() && currency.symbol.is_none() { snapshot.warnings.push("Currency could not be determined from numberFormat".into()); }
+    snapshot.workbook.currency = currency;
+    for (row_index, row) in range.values.iter().enumerate().skip(1) {
+        let raw_label = label(row.get(2));
+        let trimmed = raw_label.trim();
+        let lower = trimmed.to_lowercase();
+        let kind = if Some(row_index) == balance { RowKind::Balance }
+            else if ["остаток", "remainder", "balance left", "остается"].iter().any(|s| lower.contains(s)) { RowKind::Derived }
+            else { RowKind::Expense };
+        let mut amounts = IndexMap::new();
+        for m in &snapshot.months {
+            let column_index = m.column_index;
+            let formula = range.formulas.as_ref().and_then(|fs| fs.get(row_index)?.get(column_index))
+                .and_then(|c| match c { RawCellValue::Text(f) if f.starts_with('=') => Some(f.clone()), _ => None });
+            amounts.insert(m.key.clone(), AmountCell { row_index, column_index, value: amount(row.get(column_index)),
+                is_formula: formula.is_some(), formula });
+        }
+        if trimmed.is_empty() && amounts.values().all(|a| a.value.is_none()) { continue; }
+        let parsed = ExpenseRow { row_index, source: label(row.first()), day: amount(row.get(1)), label_trimmed: trimmed.into(), label: raw_label, kind, amounts };
+        if kind == RowKind::Balance { snapshot.balance_row = Some(parsed); } else { snapshot.rows.push(parsed); }
+    }
+    snapshot
+}
