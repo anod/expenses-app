@@ -200,6 +200,11 @@ and never affect the real DB or Excel workbook.
 Production deployment is covered in [`docs/deploy.md`](docs/deploy.md):
 Docker image, Proxmox LXC bootstrap, Tailscale-served TLS, and backups.
 
+The opt-in [Rust migration tooling](docs/rust-migration.md) provides a
+source-checked endpoint inventory, isolated differential suite, separate
+loopback side deployment, and rollback rehearsal. It does not replace the
+Node production compose configuration.
+
 ## Roadmap
 
 The full plan with all 8 phases is in

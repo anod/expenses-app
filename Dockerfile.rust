@@ -1,0 +1,56 @@
+ARG NODE_IMAGE=node:22-bookworm-slim
+ARG RUST_IMAGE=rust:1-bookworm
+
+FROM ${NODE_IMAGE} AS web
+WORKDIR /app
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 make g++ ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY package.json package-lock.json ./
+COPY apps/api/package.json apps/api/
+COPY apps/web/package.json apps/web/
+COPY packages/shared/package.json packages/shared/
+RUN npm ci --include=dev --no-audit --no-fund
+COPY tsconfig.base.json ./
+COPY packages/shared packages/shared
+COPY apps/web apps/web
+RUN npm run build --workspace=packages/shared \
+ && npm run build --workspace=apps/web
+
+FROM ${RUST_IMAGE} AS api
+WORKDIR /app
+ARG CARGO_BUILD_JOBS=1
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+COPY Cargo.toml Cargo.lock ./
+COPY apps/api-rust apps/api-rust
+COPY crates crates
+COPY apps/api/migrations apps/api/migrations
+RUN cargo build --release --locked -p expenses-api
+
+FROM debian:bookworm-slim AS runtime
+LABEL org.opencontainers.image.title="expenses-api-rust" \
+      org.opencontainers.image.source="https://github.com/anod/expenses-app" \
+      org.opencontainers.image.description="Opt-in Rust API and Angular SPA; Graph writes disabled by default"
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 1000 expenses \
+ && useradd --uid 1000 --gid expenses --no-create-home --shell /usr/sbin/nologin expenses \
+ && mkdir -p /data/dumps /data/backups /app \
+ && chown -R expenses:expenses /data /app
+WORKDIR /app
+COPY --from=api /app/target/release/expenses-api /usr/local/bin/expenses-api
+COPY --from=web --chown=expenses:expenses /app/apps/web/dist/web/browser /app/apps/web/dist/web/browser
+ENV NODE_ENV=production \
+    PORT=4000 \
+    SERVE_SPA=true \
+    SPA_DIR=/app/apps/web/dist/web/browser \
+    DB_PATH=/data/expenses.db \
+    DUMPS_DIR=/data/dumps \
+    EXPENSES_GRAPH_WRITES=false
+USER expenses
+EXPOSE 4000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/usr/local/bin/expenses-api", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/expenses-api"]
+CMD ["serve"]

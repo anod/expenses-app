@@ -13,6 +13,9 @@
     "dump": "node scripts/test-graph-connection.mjs --dump",
     "build": "npm run build --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
+    "parity:inventory": "node scripts/api-parity.mjs inventory",
+    "parity:test": "node --test scripts/parity/parity.test.mjs",
+    "parity:e2e": "node scripts/api-parity.mjs test",
     "dev": "concurrently -n api,web -c blue,green \"npm run dev -w @expenses/api\" \"npm run dev -w @expenses/web\""
   },
   "dependencies": {

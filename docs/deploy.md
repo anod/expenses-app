@@ -3,6 +3,11 @@
 Single-instance personal deployment. One Docker container in an unprivileged
 Proxmox LXC, exposed only over the user's tailnet via `tailscale serve`.
 
+The opt-in [Rust migration runbook](rust-migration.md) covers strict endpoint
+parity, isolated snapshot comparisons, `Dockerfile.rust` / `compose.rust.yml`,
+and same-database rollback rehearsal. Node remains the default production
+deployment described below.
+
 ## Topology
 
 ```
