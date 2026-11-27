@@ -21,25 +21,21 @@ impl TryFrom<String> for Channel {
 }
 impl From<Channel> for String {
     fn from(channel: Channel) -> Self {
-        match channel {
-            Channel::Bank => "bank".into(),
-            Channel::Card(id) => format!("cc:{id}"),
-            Channel::Savings(id) => format!("savings:{id}"),
-        }
-        impl std::fmt::Display for Channel {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                match self {
-                    Self::Bank => f.write_str("bank"),
-                    Self::Card(id) => write!(f, "cc:{id}"),
-                    Self::Savings(id) => write!(f, "savings:{id}"),
-                }
-            }
-        }
-        impl std::str::FromStr for Channel {
-            type Err = &'static str;
-            fn from_str(s: &str) -> Result<Self, Self::Err> { s.to_owned().try_into() }
+        channel.to_string()
+    }
+}
+impl std::fmt::Display for Channel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bank => f.write_str("bank"),
+            Self::Card(id) => write!(f, "cc:{id}"),
+            Self::Savings(id) => write!(f, "savings:{id}"),
         }
     }
+}
+impl std::str::FromStr for Channel {
+    type Err = &'static str;
+    fn from_str(s: &str) -> Result<Self, Self::Err> { s.to_owned().try_into() }
 }
 
 #[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
