@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { resolve } from 'node:path';
 import { assertReadOnlyRequest, compareResponses, readOnlyPaths, readResponse } from './parity/compare.mjs';
+import { runBenchmark } from './parity/benchmark.mjs';
 import { coverageReport, verifyInventory } from './parity/inventory.mjs';
 import { createIsolation } from './parity/isolation.mjs';
 import { startMocks } from './parity/mock-services.mjs';
@@ -46,9 +47,36 @@ async function main() {
     });
     return failed.length ? 1 : 0;
   }
+  if (mode === 'benchmark') {
+    const options = { referenceSelfTest: false, samples: 200, warmup: 30 };
+    for (let i = 0; i < args.length; i++) {
+      const flag = args[i];
+      if (flag === '--reference-self-test') { options.referenceSelfTest = true; continue; }
+      const key = { '--samples': 'samples', '--warmup': 'warmup' }[flag];
+      const value = Number(args[++i]);
+      const [min, max] = key === 'samples' ? [20, 5000] : [1, 1000];
+      if (!key || !Number.isInteger(value) || value < min || value > max) {
+        throw new Error('Usage: api-parity.mjs benchmark [--reference-self-test] [--samples 20..5000] [--warmup 1..1000]');
+      }
+      options[key] = value;
+    }
+    const isolation = await createIsolation({
+      rustBinary: process.env.PARITY_RUST_BINARY ? resolve(process.env.PARITY_RUST_BINARY) : undefined,
+      referenceSelfTest: options.referenceSelfTest,
+    });
+    let mocks;
+    try {
+      mocks = await startMocks();
+      const report = await runBenchmark(isolation, mocks, options);
+      emit(report);
+      return report.result === 'MEASURED' ? 0 : report.result === 'FAIL' ? 1 : 2;
+    } finally {
+      try { await isolation.close(); } finally { if (mocks) await mocks.close(); }
+    }
+  }
   if (!['test', 'snapshot'].includes(mode) ||
       args.some((arg) => arg !== '--reference-self-test') || args.length > 1) {
-    throw new Error('Usage: api-parity.mjs inventory | test [--reference-self-test] | snapshot | read-only NODE_ORIGIN RUST_ORIGIN');
+    throw new Error('Usage: api-parity.mjs inventory | test [--reference-self-test] | snapshot | read-only NODE_ORIGIN RUST_ORIGIN | benchmark [--reference-self-test] [--samples N] [--warmup N]');
   }
   const referenceSelfTest = args.includes('--reference-self-test');
   if (mode === 'snapshot' && (referenceSelfTest || !process.env.PARITY_SNAPSHOT_DB)) {

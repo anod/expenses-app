@@ -9,8 +9,9 @@ import { test } from 'node:test';
 import { assertReadOnlyRequest, compareResponses, difference, IdMap, readResponse } from './compare.mjs';
 import { assertIsolated, backupDatabase } from './isolation.mjs';
 import { coverageReport, endpoints, repoRoot, requiredGates, verifyInventory } from './inventory.mjs';
-import { graphToken } from './fixtures.mjs';
+import { graphToken, benchmarkPlan, benchmarkSizes } from './fixtures.mjs';
 import { startMocks } from './mock-services.mjs';
+import { loopbackClient, measure, summarize, verifyOutputs } from './benchmark.mjs';
 
 test('strict numbers, nullability, types and array order expose regressions', () => {
   for (const [left, right] of [
@@ -177,4 +178,64 @@ test('test-only preload refuses real outbound fetches and unisolated activation'
     assert.notEqual(await run({ ...env, NODE_ENV: 'production' }, 'process.exit(0)'), 0);
     assert.notEqual(await run({ ...env, PARITY_MOCK_ORIGIN: 'https://example.invalid/' }, 'process.exit(0)'), 0);
   } finally { await rm(root, { recursive: true }); }
+});
+
+test('benchmark statistics use exact median and nearest-rank p95', () => {
+  const samples = Array.from({ length: 20 }, (_, i) => 20 - i);
+  assert.deepEqual(summarize(samples), { samples: 20, medianMs: 10.5, p95Ms: 19, minMs: 1, maxMs: 20 });
+  assert.equal(summarize([3, 1, 2]).medianMs, 2);
+  for (const bad of [[1], [1, Number.NaN], [1, -1], [1, '2']]) assert.throws(() => summarize(bad));
+});
+
+test('benchmark datasets are deterministic, valid and reference only created entities', () => {
+  assert.throws(() => benchmarkPlan('small', '2026-02-30'));
+  assert.throws(() => benchmarkPlan('unknown', '2026-03-01'));
+  for (const size of Object.keys(benchmarkSizes)) {
+    const plan = benchmarkPlan(size, '2026-03-01');
+    assert.deepEqual(plan, benchmarkPlan(size, '2026-03-01'));
+    const bodies = plan.requests.map(([, , body]) => body);
+    const created = (path) => plan.requests.filter(([, p]) => p === path).map(([, , body]) => body.id);
+    const cards = new Set(created('/api/cards'));
+    const pots = new Set(created('/api/pots'));
+    assert.equal(cards.size, plan.counts.cards);
+    assert.equal(pots.size, plan.counts.pots);
+    assert.equal(created('/api/ledger').length, plan.counts.ledger);
+    for (const body of bodies) {
+      for (const key of ['asOf', 'date', 'startDate', 'endDate']) if (body[key]) {
+        assert.equal(new Date(`${body[key]}T00:00:00Z`).toISOString().slice(0, 10), body[key]);
+        if (key === 'asOf') assert.ok(body[key] <= '2026-03-01');
+      }
+      for (const key of ['amount', 'currentDebit', 'balance', 'fullPrice']) if (key in body) {
+        assert.ok(Number.isFinite(body[key]) && Object.is(Math.round(body[key] * 100) / 100, body[key]));
+      }
+      const [kind, ref] = body.channel?.split(':') ?? [];
+      if (kind === 'cc') assert.ok(cards.has(ref));
+      if (kind === 'savings') assert.ok(pots.has(ref));
+    }
+  }
+});
+
+test('benchmark refuses to time mismatched, failing or drifting responses', async () => {
+  const json = (body, status = 200) => ({
+    status, headers: { 'content-type': 'application/json; charset=utf-8' }, body: Buffer.from(JSON.stringify(body)),
+  });
+  assert.deepEqual(await verifyOutputs('/api/forecast', json({ a: 1, b: [0.3] }), json({ b: [0.3], a: 1 })), { a: 1, b: [0.3] });
+  await assert.rejects(verifyOutputs('/api/forecast', json({ b: [0.1 + 0.2] }), json({ b: [0.3] })), (error) => error.result === 'FAIL');
+  await assert.rejects(verifyOutputs('/api/forecast', json({ error: 'x' }, 500), json({ error: 'x' }, 500)), (error) => error.result === 'FAIL');
+
+  const order = [];
+  const client = (side, drift) => {
+    let calls = 0;
+    return { get: async () => { order.push(side); return ++calls === drift ? json({ changed: true }) : json({ ok: true }); } };
+  };
+  const expected = { node: json({ ok: true }).body, candidate: json({ ok: true }).body };
+  const timings = await measure({ node: client('node'), candidate: client('candidate') }, '/api/forecast', expected, { warmup: 2, samples: 5 });
+  assert.equal(timings.node.length, 5);
+  assert.equal(timings.candidate.length, 5);
+  assert.deepEqual(order.slice(0, 4), ['node', 'candidate', 'candidate', 'node']);
+  await assert.rejects(measure({ node: client('node'), candidate: client('candidate', 2) }, '/api/forecast', expected,
+    { warmup: 1, samples: 5 }), (error) => error.result === 'FAIL');
+  for (const base of ['http://example.invalid:4000', 'https://127.0.0.1:4000', 'http://user@127.0.0.1:4000', 'http://127.0.0.1:4000/api']) {
+    assert.throws(() => loopbackClient(base));
+  }
 });

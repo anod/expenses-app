@@ -145,6 +145,64 @@ categories, never response bodies or compared values. Any failed case fails
 the run even if another case passed its gate; uncovered gates are always
 listed as blocked. No skip flag can turn a partial suite green.
 
+## Performance measurement (opt-in)
+
+`npm run parity:bench` (`node scripts/api-parity.mjs benchmark`) measures
+loopback HTTP latency of Node vs the candidate Rust binary. It is never part of
+the CI gate and asserts no thresholds. It reuses the same isolation as the
+differential suite (owned temp dir, separate DB dirs, loopback ports, test-only
+Node preload, mocks, `EXPENSES_GRAPH_WRITES=false`), so it never reads or
+writes live data and makes no external requests.
+
+```sh
+# Validate the benchmark harness itself (Node vs independent Node; NOT a speedup claim)
+node scripts/api-parity.mjs benchmark --reference-self-test --samples 40 --warmup 5
+
+# Candidate run (absolute path to the release binary; PowerShell: $env:PARITY_RUST_BINARY)
+PARITY_RUST_BINARY="$PWD/target/release/expenses-api" npm run parity:bench
+PARITY_RUST_BINARY="$PWD/target/release/expenses-api" npm run parity:bench -- --samples 500 --warmup 50
+```
+
+Options: `--samples 20..5000` (default 200 measured rounds), `--warmup 1..1000`
+(default 30 rounds). Workloads, per deterministic synthetic size (`small`: 2
+cards, 1 pot, 8 recurring, 25 ledger, 3-month horizon; `large`: 6 cards, 4 pots,
+60 recurring, 400 ledger, 24-month horizon, ~1.3 MB forecast):
+
+- `GET /api/account` — minimal single-row DB read (per-request overhead);
+- `GET /api/ledger` — DB list read that scales with the workload;
+- `GET /api/forecast` — full forecast pipeline.
+
+Method: seed once through the genuine Node handlers (fixed-seed generator,
+whole-cent amounts, deterministic IDs, monthly/weekly/prediction cadences,
+installments, card/pot channels), then give each implementation its own SQLite
+online-backup copy so both serve identical IDs. Before timing, each endpoint
+must return 200 on both sides with strictly equal parsed JSON (the comparison
+rules above) and a meaningful dataset (row count, non-empty forecast charges).
+Each round then requests both implementations sequentially over one keep-alive
+HTTP/1.1 connection each, alternating which goes first; warm-up rounds are
+discarded. Every sample, warm-up included, must be 200 and byte-identical to
+its verified response, otherwise the run fails instead of timing a changed
+output. Timing covers request start until the full body is received.
+
+The JSON report lists, per workload and size: dataset counts/shape, response
+bytes, `samples`, `medianMs`, nearest-rank `p95Ms`, `minMs`, `maxMs` for each
+side, and an observational `nodeMedianOverCandidateMedian` (> 1 means the
+candidate median was lower). It contains host runtime facts but never response
+bodies or financial values. `mode` is `SYNTHETIC_HTTP_BENCHMARK` for a Rust
+candidate and `REFERENCE_SELF_TEST_NOT_SPEEDUP_CLAIM` for the self-test, whose
+ratios should be near 1. Exit codes: **0** `MEASURED`, **1** `FAIL` (status or
+output mismatch, drift during timing), **2** `BLOCKED` (setup, missing binary,
+seed rejection, non-meaningful dataset, UTC day change).
+
+Interpret results only relative to runs on the same host, build and load.
+Run the self-test on that host first: the spread of its ratios around 1 (about
+±15% for the large forecast under `--cpus=0.5` during validation) is the noise
+floor, so a candidate difference inside it is not evidence of a speedup.
+CPU quotas such as `docker run --cpus=0.5` throttle in ~100 ms periods and
+inflate p95/max (tens of ms) for both sides; for a speed comparison prefer an
+idle host or a pinned whole core (`--cpuset-cpus`), and compare medians first.
+This is loopback latency on synthetic data, not production capacity.
+
 ## Private snapshot-copy comparison
 
 Use the source DB only through SQLite's **online backup API**, never `cp` of a
