@@ -1,0 +1,924 @@
+//! The HTTP server.
+//!
+//! axum/hyper only provide the sockets and the HTTP/1 framing. Every request is answered by
+//! [`dispatch`], which walks the middleware stack of `apps/api/src/server.ts` in order: CORS and
+//! `OPTIONS`, the JSON body parser, the `/api` mount headers, `/healthz`, `/api/config`, the demo
+//! routes, the bearer guard, the forecast router, the Graph-token gate, the remaining routers,
+//! the SPA fallback and the `404` page. Mount stripping, route matching, header rules and error
+//! rendering come from `http::express`, `http::body`, `http` and `error`.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::response::Response;
+use axum::Router;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+
+use crate::auth::{self, AuthRejection, BearerGuard, RemoteJwks};
+use crate::clock::{system_clock, Clock};
+use crate::config::Config;
+use crate::db::{self, StateRepo};
+use crate::demo;
+use crate::demo::controller::{default_flag_path, lock, DemoController, SharedRepo};
+use crate::error::{ApiError, ApiResult};
+use crate::forecast;
+use crate::http::body::{drain, read_json_body};
+use crate::http::express::{api_mount, match_pattern, route_in_router, RouteDef, RouterOutcome};
+use crate::http::{apply_cors, apply_no_store, is_fresh, not_found_page, Out, Req};
+use crate::jsval::JsVal;
+use crate::paths;
+
+/// How long a shutdown may take before the process gives up and exits non-zero.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Everything a request needs; built once at startup.
+pub struct AppState {
+    pub config: Config,
+    pub repo_root: PathBuf,
+    pub clock: Clock,
+    /// The real (SQLite) repository. Handlers go through `demo.repo()`, which swaps in the
+    /// in-memory demo repository while demo mode is on.
+    pub repo: SharedRepo,
+    pub demo: Arc<DemoController>,
+    /// Present only when `REQUIRE_AUTH` is on in graph mode (`protectApi`).
+    pub guard: Option<BearerGuard>,
+    pub started: Instant,
+}
+
+/// Opens the database, the demo controller and (when auth is required) the bearer guard.
+pub fn build_state(
+    config: Config,
+    repo_root: &Path,
+    clock: Clock,
+    tz_env: Option<&str>,
+) -> Result<AppState, String> {
+    let db_path = paths::resolve(repo_root, &config.db_path);
+    let connection = db::open_db(&db_path, &clock)?;
+    tracing::info!(db_path = %db_path.display(), "sqlite ready");
+    let repo: SharedRepo = Arc::new(Mutex::new(StateRepo::new(connection, clock.clone())));
+
+    let flag_path = match &config.demo_mode_file {
+        Some(file) => paths::resolve(repo_root, file),
+        None => default_flag_path(&db_path),
+    };
+    let zone = demo::seed::process_time_zone(tz_env);
+    let demo = Arc::new(DemoController::new(
+        repo.clone(),
+        flag_path,
+        zone,
+        clock.clone(),
+    )?);
+
+    let guard = match (&config.graph, config.require_auth) {
+        (Some(graph), true) => {
+            let tenant = config.microsoft_tenant_id.as_str();
+            let jwks_url = config
+                .jwks_url_override
+                .clone()
+                .unwrap_or_else(|| auth::default_jwks_url(tenant));
+            let jwks = Arc::new(RemoteJwks::new(&jwks_url, clock.clone())?);
+            Some(BearerGuard::new(
+                auth::default_issuer(tenant),
+                graph.audiences(),
+                config.allowed_oids.iter().cloned().collect::<HashSet<_>>(),
+                jwks,
+                clock.clone(),
+            ))
+        }
+        _ => None,
+    };
+
+    Ok(AppState {
+        config,
+        repo_root: repo_root.to_path_buf(),
+        clock,
+        repo,
+        demo,
+        guard,
+        started: Instant::now(),
+    })
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new().fallback(handle).with_state(state)
+}
+
+/// `app.listen(PORT)`: dual-stack `::` when the host has IPv6, plain IPv4 otherwise.
+pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
+    match TcpListener::bind(("::", port)).await {
+        Ok(listener) => Ok(listener),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::AddrInUse | ErrorKind::PermissionDenied
+            ) =>
+        {
+            Err(err)
+        }
+        Err(_) => TcpListener::bind(("0.0.0.0", port)).await,
+    }
+}
+
+pub async fn serve<F>(
+    listener: TcpListener,
+    state: Arc<AppState>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
+/// Registers the SIGTERM/SIGINT handlers now (call it inside the runtime) and resolves once one
+/// arrives. Like `server.ts`, a shutdown that has not finished after five seconds exits 1.
+pub fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
+    #[cfg(unix)]
+    let mut signals = {
+        use tokio::signal::unix::{signal, SignalKind};
+        (
+            signal(SignalKind::terminate()).expect("install the SIGTERM handler"),
+            signal(SignalKind::interrupt()).expect("install the SIGINT handler"),
+        )
+    };
+    async move {
+        #[cfg(unix)]
+        let name = tokio::select! {
+            _ = signals.0.recv() => "SIGTERM",
+            _ = signals.1.recv() => "SIGINT",
+        };
+        #[cfg(not(unix))]
+        let name = {
+            let _ = tokio::signal::ctrl_c().await;
+            "SIGINT"
+        };
+        tracing::info!(signal = name, "shutting down");
+        tokio::spawn(async {
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+            std::process::exit(1);
+        });
+    }
+}
+
+/// The server entry point: state, listener, request loop; returns after a graceful shutdown.
+pub async fn run(config: Config, repo_root: PathBuf) -> Result<(), String> {
+    match &config.graph {
+        Some(graph) => tracing::info!(
+            source = config.expenses_source.as_str(),
+            repo_root = %repo_root.display(),
+            port = config.port,
+            authority = %graph.microsoft_authority,
+            scopes = ?graph.graph_scopes,
+            worksheet = %graph.worksheet_name,
+            "starting api"
+        ),
+        None => tracing::info!(
+            source = config.expenses_source.as_str(),
+            repo_root = %repo_root.display(),
+            port = config.port,
+            dumps_dir = %config.dumps_dir,
+            "starting api"
+        ),
+    }
+    let tz = std::env::var("TZ").ok();
+    let state = Arc::new(build_state(
+        config,
+        &repo_root,
+        system_clock(),
+        tz.as_deref(),
+    )?);
+    let port = state.config.listen_port()?;
+    let shutdown = shutdown_signal();
+    let listener = bind(port)
+        .await
+        .map_err(|err| format!("listen failed on port {port}: {err}"))?;
+    tracing::info!(port, "API listening");
+    serve(listener, state, shutdown)
+        .await
+        .map_err(|err| format!("server error: {err}"))
+}
+
+async fn handle(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let started = Instant::now();
+    let (parts, body) = request.into_parts();
+    let req = Req::from_parts(&parts);
+    let head = req.is_head();
+
+    // The handler runs to completion even when the client goes away, and a panic becomes a 500.
+    let task = {
+        let state = state.clone();
+        let req = req.clone();
+        tokio::spawn(async move { dispatch(&state, &req, body).await })
+    };
+    let out = match task.await {
+        Ok(out) => out,
+        Err(err) => {
+            tracing::error!(error = %err, "request handler failed");
+            let mut base = Out::default();
+            apply_cors(&mut base, &state.config.cors_origin);
+            error_out(&ApiError::internal("Internal Server Error")).merge_onto(base.headers)
+        }
+    };
+    tracing::info!(
+        method = %req.method,
+        path = %req.path,
+        status = out.status,
+        response_time_ms = started.elapsed().as_millis() as u64,
+        "request completed"
+    );
+    out.into_response(head)
+}
+
+async fn dispatch(state: &Arc<AppState>, req: &Req, body: Body) -> Out {
+    let mut base = Out::default();
+    apply_cors(&mut base, &state.config.cors_origin);
+
+    if req.method == "OPTIONS" {
+        drain(body).await;
+        return Out::new(204).merge_onto(base.headers);
+    }
+
+    let json = match read_json_body(req, body).await {
+        Ok(value) => value,
+        Err(err) => return error_out(&err).merge_onto(base.headers),
+    };
+
+    let mount = api_mount(&req.path);
+    if mount.is_some() {
+        apply_no_store(&mut base);
+    }
+    route(state, req, mount.as_deref(), json)
+        .await
+        .merge_onto(base.headers)
+}
+
+/// Routes still waiting for their Rust port. They answer `501` rather than pretend to work.
+const PENDING_ROUTES: &[RouteDef<()>] = &[
+    RouteDef {
+        method: "post",
+        pattern: "/backup/excel",
+        handler: (),
+    },
+    RouteDef {
+        method: "get",
+        pattern: "/esop/market",
+        handler: (),
+    },
+    RouteDef {
+        method: "post",
+        pattern: "/esop/market/update",
+        handler: (),
+    },
+    RouteDef {
+        method: "post",
+        pattern: "/esop/market-values/update",
+        handler: (),
+    },
+    RouteDef {
+        method: "post",
+        pattern: "/esop/settings/update",
+        handler: (),
+    },
+    RouteDef {
+        method: "get",
+        pattern: "/esop",
+        handler: (),
+    },
+    RouteDef {
+        method: "get",
+        pattern: "/esop/status",
+        handler: (),
+    },
+];
+
+/// `needsGraphPassthroughToken` in `server.ts`, evaluated against the mount-stripped path.
+fn needs_graph_passthrough_token(path: &str) -> bool {
+    path == "/expenses"
+        || path.starts_with("/workbook/")
+        || path.starts_with("/backup/")
+        || path == "/esop"
+        || path.starts_with("/esop/status")
+}
+
+async fn route(state: &Arc<AppState>, req: &Req, mount: Option<&str>, body: JsVal) -> Out {
+    let method = req.method.as_str();
+    let get_like = method == "GET" || method == "HEAD";
+
+    if get_like && match_pattern("/healthz", &req.path).is_some() {
+        return healthz(state, req);
+    }
+    if get_like && match_pattern("/api/config", &req.path).is_some() {
+        return api_config(state);
+    }
+
+    let Some(mount_path) = mount else {
+        return unmatched(state, req);
+    };
+
+    match route_in_router(demo::routes::ROUTES, method, mount_path) {
+        RouterOutcome::Matched { handler, .. } => {
+            let state = state.clone();
+            let req = req.clone();
+            return json_result(
+                run_blocking(move || {
+                    demo::routes::handle(
+                        handler,
+                        &req,
+                        &body,
+                        &state.demo,
+                        &state.config.cors_origin,
+                    )
+                })
+                .await,
+            );
+        }
+        RouterOutcome::LayerError(err) => return error_out(&err),
+        RouterOutcome::NoMatch => {}
+    }
+
+    let demo_active = state.demo.is_active();
+    if let Some(guard) = &state.guard {
+        if !demo_active {
+            if let Err(rejection) = guard.verify(req.header("authorization").as_deref()).await {
+                return rejection_out(&rejection);
+            }
+        }
+    }
+
+    match route_in_router(forecast::routes::ROUTES, method, mount_path) {
+        RouterOutcome::Matched { handler, params } => {
+            let demo = state.demo.clone();
+            return json_result(
+                run_blocking(move || {
+                    let repo = demo.repo();
+                    let guard = lock(&repo);
+                    forecast::routes::handle(handler, &params, &body, &guard)
+                })
+                .await,
+            );
+        }
+        RouterOutcome::LayerError(err) => return error_out(&err),
+        RouterOutcome::NoMatch => {}
+    }
+
+    if state.config.is_graph() && !demo_active && needs_graph_passthrough_token(mount_path) {
+        if let Err(err) = auth::require_graph_token(req.header("x-ms-graph-token").as_deref()) {
+            return error_out(&err);
+        }
+    }
+
+    let pending_app_route = get_like
+        && (match_pattern("/api/expenses", &req.path).is_some()
+            || match_pattern("/api/workbook/status", &req.path).is_some());
+    if pending_app_route
+        || matches!(
+            route_in_router(PENDING_ROUTES, method, mount_path),
+            RouterOutcome::Matched { .. }
+        )
+    {
+        return not_implemented(req);
+    }
+
+    unmatched(state, req)
+}
+
+/// What is left once no route claimed the request: the SPA (not ported yet) or the `404` page.
+fn unmatched(state: &AppState, req: &Req) -> Out {
+    let get_like = req.method == "GET" || req.method == "HEAD";
+    if state.config.serve_spa
+        && get_like
+        && !req.path.starts_with("/api/")
+        && req.path != "/healthz"
+    {
+        return not_implemented(req);
+    }
+    not_found_page(&req.method, &req.path)
+}
+
+fn not_implemented(req: &Req) -> Out {
+    Out::json(
+        501,
+        &json!({
+            "error": "NOT_IMPLEMENTED",
+            "message": format!("{} {} is not implemented in the Rust API yet", req.method, req.path),
+        }),
+    )
+}
+
+fn healthz(state: &AppState, req: &Req) -> Out {
+    let body = json!({
+        "status": "ok",
+        "uptime": state.started.elapsed().as_secs_f64(),
+        "source": state.config.expenses_source.as_str(),
+        "demo": state.demo.is_active(),
+    });
+    let mut out = Out::json(200, &body);
+    let etag = out.get("etag").map(str::to_string);
+    if is_fresh(req, etag.as_deref(), None) {
+        out.status = 304;
+        out.remove("content-type");
+        out.remove("content-length");
+        out.remove("transfer-encoding");
+        out.body.clear();
+    }
+    out
+}
+
+fn api_config(state: &AppState) -> Out {
+    let value = if state.demo.is_active() {
+        json!({"source": "demo", "auth": null, "demo": true})
+    } else if let Some(graph) = &state.config.graph {
+        let api_scope = graph.api_scope();
+        let mut scopes = graph.graph_scopes.clone();
+        scopes.push(api_scope.clone());
+        json!({
+            "source": "graph",
+            "auth": {
+                "clientId": graph.microsoft_client_id,
+                "authority": graph.microsoft_authority,
+                "scopes": scopes,
+                "apiScopes": [api_scope],
+                "graphScopes": graph.graph_scopes,
+            },
+            "demo": false,
+        })
+    } else {
+        json!({"source": "dump", "auth": null, "demo": false})
+    };
+    Out::json(200, &value)
+}
+
+fn json_result(result: ApiResult<Value>) -> Out {
+    match result {
+        Ok(value) => Out::json(200, &value),
+        Err(err) => error_out(&err),
+    }
+}
+
+/// `errorHandler.ts`: the status and body contract of every failure.
+fn error_out(err: &ApiError) -> Out {
+    let (status, body) = err.status_and_body();
+    if status >= 500 {
+        tracing::error!(status, error = %err, "request failed");
+    }
+    Out::json(status, &body)
+}
+
+fn rejection_out(rejection: &AuthRejection) -> Out {
+    let mut out = Out::json(rejection.status(), &rejection.body());
+    if let Some(challenge) = rejection.www_authenticate() {
+        out.set_bytes("www-authenticate", &challenge);
+    }
+    out
+}
+
+/// Runs blocking work (SQLite, filesystem) off the async executor.
+async fn run_blocking<T, F>(work: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> ApiResult<T> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(err) => Err(ApiError::internal(format!("blocking task failed: {err}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::fixed_clock;
+    use crate::config::load_config;
+    use std::collections::HashMap;
+    use tokio::sync::oneshot;
+
+    const CLIENT_ID: &str = "11111111-1111-4111-8111-111111111111";
+    const OID: &str = "33333333-3333-4333-8333-333333333333";
+    const ORIGIN: &str = "http://localhost:4200";
+
+    struct TestServer {
+        base: String,
+        client: reqwest::Client,
+        dir: tempfile::TempDir,
+        shutdown: Option<oneshot::Sender<()>>,
+        task: tokio::task::JoinHandle<std::io::Result<()>>,
+    }
+
+    impl TestServer {
+        async fn start(extra: &[(&str, &str)]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut vars: HashMap<String, String> = HashMap::new();
+            let mut set = |key: &str, value: &str| {
+                vars.insert(key.to_string(), value.to_string());
+            };
+            set("NODE_ENV", "test");
+            set("EXPENSES_SOURCE", "dump");
+            set("DB_PATH", &dir.path().join("expenses.db").to_string_lossy());
+            set("DUMPS_DIR", &dir.path().join("dumps").to_string_lossy());
+            for (key, value) in extra {
+                set(key, value);
+            }
+            let config = load_config(&vars).expect("config");
+            let at = chrono::DateTime::parse_from_rfc3339("2026-11-27T12:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc);
+            let state = Arc::new(
+                build_state(config, dir.path(), fixed_clock(at), Some("UTC")).expect("state"),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (shutdown, stop) = oneshot::channel::<()>();
+            let task = tokio::spawn(serve(listener, state, async move {
+                let _ = stop.await;
+            }));
+            Self {
+                base: format!("http://{addr}"),
+                client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                dir,
+                shutdown: Some(shutdown),
+                task,
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("{}{}", self.base, path)
+        }
+
+        async fn get(&self, path: &str) -> reqwest::Response {
+            self.client.get(self.url(path)).send().await.unwrap()
+        }
+    }
+
+    fn graph_auth() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("EXPENSES_SOURCE", "graph"),
+            ("MICROSOFT_CLIENT_ID", CLIENT_ID),
+            ("REQUIRE_AUTH", "true"),
+            ("ALLOWED_OIDS", OID),
+        ]
+    }
+
+    fn header<'a>(res: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+        res.headers().get(name).and_then(|v| v.to_str().ok())
+    }
+
+    fn assert_cors(res: &reqwest::Response) {
+        assert_eq!(header(res, "access-control-allow-origin"), Some(ORIGIN));
+        assert_eq!(
+            header(res, "access-control-allow-methods"),
+            Some("GET,POST,PATCH,OPTIONS")
+        );
+        assert_eq!(
+            header(res, "access-control-allow-headers"),
+            Some("Content-Type,Authorization,X-MS-Graph-Token")
+        );
+        assert_eq!(header(res, "vary"), Some("Origin"));
+    }
+
+    fn assert_no_store(res: &reqwest::Response) {
+        assert_eq!(
+            header(res, "cache-control"),
+            Some("no-store, no-cache, must-revalidate")
+        );
+        assert_eq!(header(res, "pragma"), Some("no-cache"));
+        assert_eq!(header(res, "expires"), Some("0"));
+    }
+
+    #[tokio::test]
+    async fn healthz_is_public_json_without_cache_headers() {
+        let server = TestServer::start(&[]).await;
+        let res = server.get("/healthz").await;
+        assert_eq!(res.status(), 200);
+        assert_cors(&res);
+        assert_eq!(
+            header(&res, "content-type"),
+            Some("application/json; charset=utf-8")
+        );
+        assert!(res.headers().get("cache-control").is_none());
+        assert!(res.headers().get("etag").is_some());
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["source"], "dump");
+        assert_eq!(body["demo"], false);
+        assert!(body["uptime"].is_number());
+    }
+
+    #[tokio::test]
+    async fn healthz_head_and_conditional_requests_follow_express() {
+        let server = TestServer::start(&[]).await;
+        let res = server
+            .client
+            .head(server.url("/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert!(res.bytes().await.unwrap().is_empty());
+
+        let res = server
+            .client
+            .head(server.url("/HEALTHZ/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert!(header(&res, "content-length").is_some());
+
+        let res = server
+            .client
+            .get(server.url("/healthz"))
+            .header("if-none-match", "*")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 304);
+        assert!(res.headers().get("content-type").is_none());
+        assert!(res.headers().get("content-length").is_none());
+        assert_cors(&res);
+        assert!(res.bytes().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forecast_is_served_through_the_api_mount_headers() {
+        let server = TestServer::start(&[]).await;
+        let res = server
+            .client
+            .get(server.url("/api/forecast"))
+            .header("if-none-match", "*")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_cors(&res);
+        assert_no_store(&res);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["startDate"], "2026-11-27");
+        assert!(body["days"].is_array());
+
+        let res = server
+            .client
+            .head(server.url("/api/forecast"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert!(header(&res, "content-length").is_some());
+    }
+
+    #[tokio::test]
+    async fn options_answers_204_with_only_the_cors_headers() {
+        let server = TestServer::start(&[]).await;
+        for path in ["/api/cards", "/healthz", "/anything"] {
+            let res = server
+                .client
+                .request(reqwest::Method::OPTIONS, server.url(path))
+                .body("{not json")
+                .header("content-type", "application/json")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 204, "{path}");
+            assert_cors(&res);
+            assert!(res.headers().get("cache-control").is_none(), "{path}");
+            assert!(res.headers().get("content-type").is_none(), "{path}");
+            assert!(res.bytes().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_routes_get_the_finalhandler_page() {
+        let server = TestServer::start(&[]).await;
+        let res = server.get("/api/nope").await;
+        assert_eq!(res.status(), 404);
+        assert_cors(&res);
+        assert_no_store(&res);
+        assert_eq!(
+            header(&res, "content-type"),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            header(&res, "content-security-policy"),
+            Some("default-src 'none'")
+        );
+        assert_eq!(header(&res, "x-content-type-options"), Some("nosniff"));
+        assert!(res.text().await.unwrap().contains("Cannot GET /api/nope"));
+
+        let res = server.get("/elsewhere").await;
+        assert_eq!(res.status(), 404);
+        assert!(res.headers().get("cache-control").is_none());
+
+        let res = server
+            .client
+            .put(server.url("/api/account"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404);
+        assert!(res
+            .text()
+            .await
+            .unwrap()
+            .contains("Cannot PUT /api/account"));
+    }
+
+    #[tokio::test]
+    async fn malformed_json_is_a_400_with_cors_only() {
+        let server = TestServer::start(&[]).await;
+        let res = server
+            .client
+            .post(server.url("/api/cards"))
+            .header("content-type", "application/json")
+            .body("{bad")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400);
+        assert_cors(&res);
+        assert!(res.headers().get("cache-control").is_none());
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "error": "BAD_REQUEST",
+                "message": "Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn undecodable_route_params_end_in_the_error_handler() {
+        let server = TestServer::start(&[]).await;
+        let res = server.get("/api/cards/%").await;
+        assert_eq!(res.status(), 400);
+        assert_no_store(&res);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["error"], "BAD_REQUEST");
+        assert_eq!(body["message"], "Failed to decode param '%'");
+    }
+
+    #[tokio::test]
+    async fn ledger_round_trips_through_the_sqlite_repository() {
+        let server = TestServer::start(&[]).await;
+        let created = server
+            .client
+            .post(server.url("/api/ledger"))
+            .json(&json!({
+                "id": "l1",
+                "date": "2026-02-30",
+                "description": "raw date",
+                "amount": -12.5,
+                "channel": "bank",
+                "status": "pending"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 200);
+        let listed: Value = server.get("/api/ledger").await.json().await.unwrap();
+        let entries = listed.as_array().expect("ledger list");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["date"], "2026-02-30");
+        let forecast = server.get("/api/forecast").await;
+        assert_eq!(forecast.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn bearer_guard_protects_every_api_path_but_not_the_public_ones() {
+        let server = TestServer::start(&graph_auth()).await;
+        for path in [
+            "/api/account",
+            "/api/forecast",
+            "/api/nope",
+            "/api/expenses",
+        ] {
+            let res = server.get(path).await;
+            assert_eq!(res.status(), 401, "{path}");
+            assert_cors(&res);
+            assert_no_store(&res);
+            assert!(
+                header(&res, "www-authenticate").is_some_and(|v| v.starts_with("Bearer")),
+                "{path}"
+            );
+            let body: Value = res.json().await.unwrap();
+            assert_eq!(body["error"], "UNAUTHENTICATED", "{path}");
+        }
+        for path in ["/healthz", "/api/config", "/api/demo"] {
+            assert_eq!(server.get(path).await.status(), 200, "{path}");
+        }
+        let res = server.get("/api/config").await;
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["source"], "graph");
+        assert_eq!(body["auth"]["clientId"], CLIENT_ID);
+        assert_eq!(
+            body["auth"]["apiScopes"],
+            json!([format!("api://{CLIENT_ID}/access")])
+        );
+        assert_eq!(body["demo"], false);
+    }
+
+    #[tokio::test]
+    async fn graph_token_gate_runs_after_the_forecast_router() {
+        let server = TestServer::start(&[
+            ("EXPENSES_SOURCE", "graph"),
+            ("MICROSOFT_CLIENT_ID", CLIENT_ID),
+        ])
+        .await;
+        let res = server.get("/api/forecast").await;
+        assert_eq!(res.status(), 200);
+        let res = server.get("/api/expenses").await;
+        assert_eq!(res.status(), 400);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["error"], "GRAPH_TOKEN_MISSING");
+        for path in ["/api/workbook/status", "/api/esop", "/api/esop/status"] {
+            let res = server.get(path).await;
+            assert_eq!(res.status(), 400, "{path}");
+            let body: Value = res.json().await.unwrap();
+            assert_eq!(body["error"], "GRAPH_TOKEN_MISSING", "{path}");
+        }
+        let res = server
+            .client
+            .post(server.url("/api/backup/excel"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400);
+        // `/esop/market` is not one of the pass-through paths.
+        assert_eq!(server.get("/api/esop/market").await.status(), 501);
+    }
+
+    #[tokio::test]
+    async fn demo_mode_switches_state_and_bypasses_the_guard() {
+        let server = TestServer::start(&graph_auth()).await;
+        let denied = server
+            .client
+            .post(server.url("/api/demo"))
+            .header("origin", "https://example.invalid")
+            .json(&json!({"enabled": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 403);
+
+        let enabled = server
+            .client
+            .post(server.url("/api/demo"))
+            .header("origin", ORIGIN)
+            .json(&json!({"enabled": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(enabled.status(), 200);
+        assert!(server.dir.path().join("demo-mode.json").exists());
+
+        let config: Value = server.get("/api/config").await.json().await.unwrap();
+        assert_eq!(
+            config,
+            json!({"source": "demo", "auth": null, "demo": true})
+        );
+        let health: Value = server.get("/healthz").await.json().await.unwrap();
+        assert_eq!(health["demo"], true);
+        assert_eq!(server.get("/api/account").await.status(), 200);
+        assert_eq!(server.get("/api/forecast").await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn unported_routes_answer_501_never_success() {
+        let server = TestServer::start(&[]).await;
+        for path in ["/api/esop", "/api/esop/status", "/api/expenses"] {
+            let res = server.get(path).await;
+            assert_eq!(res.status(), 501, "{path}");
+            let body: Value = res.json().await.unwrap();
+            assert_eq!(body["error"], "NOT_IMPLEMENTED", "{path}");
+        }
+        let res = server
+            .client
+            .post(server.url("/api/backup/excel"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 501);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_completes_with_an_idle_keep_alive_client() {
+        let mut server = TestServer::start(&[]).await;
+        assert_eq!(server.get("/healthz").await.status(), 200);
+        let _ = server.shutdown.take().unwrap().send(());
+        let finished = tokio::time::timeout(Duration::from_secs(5), &mut server.task).await;
+        assert!(
+            matches!(finished, Ok(Ok(Ok(())))),
+            "server did not stop: {finished:?}"
+        );
+    }
+}

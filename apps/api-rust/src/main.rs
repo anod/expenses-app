@@ -1,6 +1,4 @@
 fn main() {
-    println!(
-        "{} embedded migrations",
-        expenses_api::migrations_embedded::MIGRATIONS.len()
-    );
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(expenses_api::cli::main_with(&args));
 }

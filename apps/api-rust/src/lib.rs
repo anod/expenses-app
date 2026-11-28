@@ -1,4 +1,6 @@
 pub mod auth;
+pub mod backup_db;
+pub mod cli;
 pub mod clock;
 pub mod config;
 pub mod core_bridge;
@@ -19,6 +21,7 @@ pub mod logging;
 pub mod model;
 pub mod paths;
 pub mod schemas;
+pub mod server;
 pub mod zod;
 
 #[cfg(test)]
