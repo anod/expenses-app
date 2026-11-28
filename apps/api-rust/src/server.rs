@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
 use crate::auth::{self, AuthRejection, BearerGuard, RemoteJwks};
+use crate::backup;
 use crate::clock::{iso_millis, system_clock, Clock};
 use crate::config::Config;
 use crate::db::{self, StateRepo};
@@ -29,10 +30,12 @@ use crate::demo;
 use crate::demo::controller::{default_flag_path, lock, DemoController, SharedRepo};
 use crate::dump_reader::DumpReader;
 use crate::error::{ApiError, ApiResult};
+use crate::esop;
+use crate::esop::market::MarketClient;
 use crate::forecast;
 use crate::graph::GraphServices;
 use crate::http::body::{drain, read_json_body};
-use crate::http::express::{api_mount, match_pattern, route_in_router, RouteDef, RouterOutcome};
+use crate::http::express::{api_mount, match_pattern, route_in_router, RouterOutcome};
 use crate::http::{apply_cors, apply_no_store, is_fresh, not_found_page, Out, Req};
 use crate::jsval::JsVal;
 use crate::paths;
@@ -55,6 +58,9 @@ pub struct AppState {
     pub dump_reader: DumpReader,
     /// Present only in graph mode.
     pub graph: Option<GraphServices>,
+    /// Yahoo Finance quotes for the ESOP routes (`EXPENSES_MARKET_DATA_BASE_URL` redirects it in
+    /// test mode).
+    pub market: MarketClient,
     pub started: Instant,
 }
 
@@ -111,6 +117,7 @@ pub fn build_state(
         None => None,
     };
     let dump_reader = DumpReader::new(paths::resolve(repo_root, &config.dumps_dir), clock.clone());
+    let market = MarketClient::new(config.market_data_base_url.as_deref(), clock.clone())?;
 
     Ok(AppState {
         config,
@@ -121,6 +128,7 @@ pub fn build_state(
         guard,
         dump_reader,
         graph,
+        market,
         started: Instant::now(),
     })
 }
@@ -280,45 +288,6 @@ async fn dispatch(state: &Arc<AppState>, req: &Req, body: Body) -> Out {
         .merge_onto(base.headers)
 }
 
-/// Routes still waiting for their Rust port. They answer `501` rather than pretend to work.
-const PENDING_ROUTES: &[RouteDef<()>] = &[
-    RouteDef {
-        method: "post",
-        pattern: "/backup/excel",
-        handler: (),
-    },
-    RouteDef {
-        method: "get",
-        pattern: "/esop/market",
-        handler: (),
-    },
-    RouteDef {
-        method: "post",
-        pattern: "/esop/market/update",
-        handler: (),
-    },
-    RouteDef {
-        method: "post",
-        pattern: "/esop/market-values/update",
-        handler: (),
-    },
-    RouteDef {
-        method: "post",
-        pattern: "/esop/settings/update",
-        handler: (),
-    },
-    RouteDef {
-        method: "get",
-        pattern: "/esop",
-        handler: (),
-    },
-    RouteDef {
-        method: "get",
-        pattern: "/esop/status",
-        handler: (),
-    },
-];
-
 /// `needsGraphPassthroughToken` in `server.ts`, evaluated against the mount-stripped path.
 fn needs_graph_passthrough_token(path: &str) -> bool {
     path == "/expenses"
@@ -397,6 +366,33 @@ async fn route(state: &Arc<AppState>, req: &Req, mount: Option<&str>, body: JsVa
         }
     }
 
+    match route_in_router(backup::routes::ROUTES, method, mount_path) {
+        RouterOutcome::Matched { handler, .. } => {
+            let deps = backup::routes::BackupDeps {
+                demo: &state.demo,
+                writer: state.graph.as_ref().map(|graph| &graph.writer),
+                graph_token: graph_token.as_deref(),
+            };
+            return json_result(backup::routes::handle(handler, &body, &deps).await);
+        }
+        RouterOutcome::LayerError(err) => return error_out(&err),
+        RouterOutcome::NoMatch => {}
+    }
+
+    match route_in_router(esop::routes::ROUTES, method, mount_path) {
+        RouterOutcome::Matched { handler, .. } => {
+            let deps = esop::routes::EsopDeps {
+                demo: &state.demo,
+                reader: state.graph.as_ref().and_then(|graph| graph.esop.as_ref()),
+                market: &state.market,
+                clock: &state.clock,
+            };
+            return json_result(esop::routes::handle(handler, req, &body, &deps).await);
+        }
+        RouterOutcome::LayerError(err) => return error_out(&err),
+        RouterOutcome::NoMatch => {}
+    }
+
     if get_like {
         if match_pattern("/api/expenses", &req.path).is_some() {
             return expenses(state, graph_token.as_deref()).await;
@@ -404,13 +400,6 @@ async fn route(state: &Arc<AppState>, req: &Req, mount: Option<&str>, body: JsVa
         if match_pattern("/api/workbook/status", &req.path).is_some() {
             return workbook_status(state, graph_token.as_deref()).await;
         }
-    }
-
-    if matches!(
-        route_in_router(PENDING_ROUTES, method, mount_path),
-        RouterOutcome::Matched { .. }
-    ) {
-        return not_implemented(req);
     }
 
     unmatched(state, req)
@@ -583,6 +572,7 @@ mod tests {
     use super::*;
     use crate::clock::fixed_clock;
     use crate::config::load_config;
+    use crate::fixtures;
     use crate::testkit::{MockResponse, MockServer, Recorded};
     use std::collections::HashMap;
     use tokio::sync::oneshot;
@@ -913,9 +903,11 @@ mod tests {
 
     #[tokio::test]
     async fn graph_token_gate_runs_after_the_forecast_router() {
+        let yahoo = MockServer::start(fixtures::yahoo_script).await;
         let server = TestServer::start(&[
             ("EXPENSES_SOURCE", "graph"),
             ("MICROSOFT_CLIENT_ID", CLIENT_ID),
+            ("EXPENSES_MARKET_DATA_BASE_URL", yahoo.origin.as_str()),
         ])
         .await;
         let res = server.get("/api/forecast").await;
@@ -938,8 +930,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), 400);
-        // `/esop/market` is not one of the pass-through paths.
-        assert_eq!(server.get("/api/esop/market").await.status(), 501);
+        // `/esop/market` is not one of the pass-through paths: it needs no token at all.
+        let res = server.get("/api/esop/market").await;
+        assert_eq!(res.status(), 200);
+        assert_eq!(json_of(res).await["usdNisRate"], 3.6);
+        assert_eq!(yahoo.requests().len(), 2);
     }
 
     #[tokio::test]
@@ -978,13 +973,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unported_routes_answer_501_never_success() {
+    async fn esop_and_backup_without_a_workbook_are_not_configured() {
         let server = TestServer::start(&[]).await;
         for path in ["/api/esop", "/api/esop/status"] {
             let res = server.get(path).await;
             assert_eq!(res.status(), 501, "{path}");
-            let body: Value = res.json().await.unwrap();
-            assert_eq!(body["error"], "NOT_IMPLEMENTED", "{path}");
+            assert_eq!(
+                json_of(res).await,
+                json!({
+                    "error": "ESOP_NOT_CONFIGURED",
+                    "message": "Set ESOP_WORKBOOK_URL and run in graph mode to enable ESOP."
+                }),
+                "{path}"
+            );
         }
         let res = server
             .client
@@ -993,7 +994,14 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 501);
+        assert_eq!(res.status(), 503);
+        assert_eq!(
+            json_of(res).await,
+            json!({
+                "error": "GRAPH_NOT_CONFIGURED",
+                "message": "Excel backup is unavailable: no Graph workbook is configured for this server."
+            })
+        );
     }
 
     fn synthetic_dump() -> String {
@@ -1275,6 +1283,409 @@ mod tests {
         // Without a token the gate does not fire for these spellings either.
         assert_eq!(server.get("/api/Expenses").await.status(), 200);
         assert!(mock.requests().is_empty(), "Graph must not be called");
+    }
+
+    /// One mock that plays the main workbook, the ESOP workbook and the backup target at once.
+    /// They share a drive item; the request decides what comes back.
+    fn graph_esop_script(request: &Recorded) -> MockResponse {
+        if fixtures::is_used_range(request) {
+            return MockResponse::json(200, fixtures::esop_range());
+        }
+        if request.method == "GET" && request.path().ends_with("/usedRange") {
+            return MockResponse::json(
+                200,
+                serde_json::from_str::<Value>(&synthetic_dump()).unwrap()["usedRange"].clone(),
+            );
+        }
+        fixtures::backup_workbook_response(request, &["Sheet1", "ESOP"])
+    }
+
+    /// A graph-mode server with an ESOP workbook; `writes` is `EXPENSES_GRAPH_WRITES`.
+    async fn esop_server(graph: &MockServer, yahoo: &MockServer, writes: &str) -> TestServer {
+        TestServer::start(&[
+            ("EXPENSES_SOURCE", "graph"),
+            ("MICROSOFT_CLIENT_ID", CLIENT_ID),
+            ("GRAPH_BASE_URL", graph.origin.as_str()),
+            ("GRAPH_TIMEOUT_MS", "2000"),
+            ("ONEDRIVE_WORKBOOK_URL", "https://onedrive.example/shared"),
+            ("WORKSHEET_NAME", "Sheet1"),
+            ("ESOP_WORKBOOK_URL", "https://onedrive.example/esop"),
+            ("ESOP_WORKSHEET_NAME", "ESOP"),
+            ("EXPENSES_MARKET_DATA_BASE_URL", yahoo.origin.as_str()),
+            ("EXPENSES_GRAPH_WRITES", writes),
+        ])
+        .await
+    }
+
+    async fn call(
+        server: &TestServer,
+        method: reqwest::Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut request = server.client.request(method, server.url(path));
+        if let Some(token) = token {
+            request = request.header("x-ms-graph-token", token);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let res = request.send().await.unwrap();
+        let status = res.status().as_u16();
+        (status, json_of(res).await)
+    }
+
+    fn assert_bearer(graph: &MockServer, token: &str) {
+        let requests = graph.requests();
+        assert!(!requests.is_empty());
+        for request in &requests {
+            assert_eq!(
+                request.header("authorization").as_deref(),
+                Some(format!("Bearer {token}").as_str()),
+                "{} {}",
+                request.method,
+                request.path_and_query
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_esop_routes_check_the_token_where_node_does() {
+        use reqwest::Method;
+        let graph = MockServer::start(graph_esop_script).await;
+        let yahoo = MockServer::start(fixtures::yahoo_script).await;
+        let server = esop_server(&graph, &yahoo, "true").await;
+        let passthrough = json!({
+            "error": "GRAPH_TOKEN_MISSING",
+            "message": "X-MS-Graph-Token header is required for Microsoft Graph passthrough routes"
+        });
+        let required = json!({
+            "error": "GRAPH_TOKEN_REQUIRED",
+            "message": "Missing X-MS-Graph-Token header."
+        });
+
+        // The gate in front of the routers answers for these paths, and a blank token is no token.
+        for token in [None, Some("   ")] {
+            for path in ["/api/esop", "/api/esop/status"] {
+                let answer = call(&server, Method::GET, path, token, None).await;
+                assert_eq!(answer, (400, passthrough.clone()), "{path} {token:?}");
+            }
+        }
+        let backup = call(
+            &server,
+            Method::POST,
+            "/api/backup/excel",
+            None,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(backup, (400, passthrough.clone()));
+
+        // Everywhere else the route's own check answers, and it asks for the token as 401.
+        let writes = [
+            (Method::GET, "/api/esop/", None),
+            (Method::POST, "/api/esop/market/update", Some(json!({}))),
+            (
+                Method::POST,
+                "/api/esop/market-values/update",
+                Some(json!({"usdNisRate": 3.7, "currentPriceUsd": 455})),
+            ),
+            (
+                Method::POST,
+                "/api/esop/settings/update",
+                Some(json!({"lockDownDays": 365, "incomeTaxRate": 0.25})),
+            ),
+        ];
+        for (method, path, body) in writes {
+            let answer = call(&server, method, path, None, body).await;
+            assert_eq!(answer, (401, required.clone()), "{path}");
+        }
+
+        // `/api/Backup/excel` skips the gate and reaches the route, which has its own message.
+        let (status, body) = call(
+            &server,
+            Method::POST,
+            "/api/Backup/excel",
+            None,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body,
+            json!({
+                "error": "GRAPH_TOKEN_MISSING",
+                "message": "X-MS-Graph-Token header is required for Excel backup"
+            })
+        );
+
+        assert!(graph.requests().is_empty(), "no token, no Graph traffic");
+        assert!(yahoo.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn graph_esop_reads_forward_the_callers_token() {
+        use reqwest::Method;
+        let graph = MockServer::start(graph_esop_script).await;
+        let yahoo = MockServer::start(fixtures::yahoo_script).await;
+        let server = esop_server(&graph, &yahoo, "true").await;
+
+        let (status, body) = call(
+            &server,
+            Method::GET,
+            "/api/esop/status",
+            Some("caller-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body,
+            json!({
+                "source": "graph",
+                "workbook": {
+                    "driveId": "fixture-drive",
+                    "itemId": "fixture-item",
+                    "name": "synthetic.xlsx",
+                    "lastModifiedDateTime": fixtures::STAMP,
+                    "webUrl": "https://example.invalid/synthetic"
+                },
+                "fetchedAt": "2026-11-27T12:00:00.000Z"
+            })
+        );
+
+        let (status, body) = call(
+            &server,
+            Method::GET,
+            "/api/esop?usdNisRate=4",
+            Some("caller-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["assumptions"]["usdNisRate"], 4);
+        assert_eq!(body["assumptions"]["currentPriceUsd"], 25);
+        assert_eq!(body["assumptions"]["asOf"], "2026-11-27");
+        assert_eq!(body["grants"].as_array().map(Vec::len), Some(1));
+
+        assert!(graph
+            .requests()
+            .iter()
+            .all(|request| request.method == "GET"));
+        assert_bearer(&graph, "caller-token");
+        assert!(yahoo.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn graph_esop_writes_reach_the_workbook_with_the_callers_token() {
+        use reqwest::Method;
+        let graph = MockServer::start(graph_esop_script).await;
+        let yahoo = MockServer::start(fixtures::yahoo_script).await;
+        let server = esop_server(&graph, &yahoo, "true").await;
+        let stamp = "2026-11-27T12:00:00.000Z";
+
+        let (status, body) = call(
+            &server,
+            Method::POST,
+            "/api/esop/market-values/update",
+            Some("caller-token"),
+            Some(json!({"usdNisRate": 3.75, "currentPriceUsd": 30.25})),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["applied"],
+            json!({"usdNisRate": 3.75, "currentPriceUsd": 30.25})
+        );
+        let patches = fixtures::range_patches(&graph);
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0].json(), json!({"values": [[3.75], [30.25]]}));
+        assert_eq!(
+            patches[1].json(),
+            json!({"values": [[stamp], [stamp]], "numberFormat": [["@"], ["@"]]})
+        );
+        assert_bearer(&graph, "caller-token");
+        graph.clear();
+
+        let (status, body) = call(
+            &server,
+            Method::POST,
+            "/api/esop/settings/update",
+            Some("caller-token"),
+            Some(json!({"lockDownDays": 365, "incomeTaxRate": 0.25})),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["applied"],
+            json!({"lockDownDays": 365, "incomeTaxRate": 0.25})
+        );
+        let patches = fixtures::range_patches(&graph);
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0].json(), json!({"values": [[365]]}));
+        assert_eq!(patches[1].json(), json!({"values": [[0.25]]}));
+        assert_bearer(&graph, "caller-token");
+        graph.clear();
+
+        let (status, body) = call(
+            &server,
+            Method::POST,
+            "/api/esop/market/update",
+            Some("caller-token"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["stock"]["symbol"], "MSFT");
+        assert_eq!(body["stock"]["price"], 440);
+        assert_eq!(body["fx"]["symbol"], "USDILS=X");
+        assert_eq!(body["fx"]["price"], 3.6);
+        let patches = fixtures::range_patches(&graph);
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0].json(), json!({"values": [[3.6], [440]]}));
+        assert_eq!(
+            patches[1].json(),
+            json!({"values": [[stamp], [stamp]], "numberFormat": [["@"], ["@"]]})
+        );
+        assert_bearer(&graph, "caller-token");
+        assert_eq!(yahoo.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn graph_backup_writes_the_snapshot_with_the_callers_token() {
+        use reqwest::Method;
+        let graph = MockServer::start(graph_esop_script).await;
+        let yahoo = MockServer::start(fixtures::yahoo_script).await;
+        let server = esop_server(&graph, &yahoo, "true").await;
+
+        let (status, body) = call(
+            &server,
+            Method::POST,
+            "/api/backup/excel",
+            Some("caller-token"),
+            Some(json!({"targetSheet": "Mine", "rawSheetName": "Raw"})),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["workbook"], "synthetic.xlsx");
+        assert_eq!(body["targetSheet"], "Mine");
+        assert_eq!(body["rawSheet"], "Raw");
+        assert_eq!(body["mode"], "overwrite");
+        assert_eq!(body["syncedAt"], "2026-11-27T12:00:00.000Z");
+
+        let requests = graph.requests();
+        let adds = requests
+            .iter()
+            .filter(|request| request.method == "POST" && request.path().ends_with("/add"))
+            .count();
+        assert_eq!(adds, 2, "neither sheet existed");
+        assert_eq!(fixtures::range_patches(&graph).len(), 2);
+        assert_bearer(&graph, "caller-token");
+        assert!(yahoo.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn disabled_graph_writes_refuse_every_write_route_and_leave_reads_alone() {
+        use reqwest::Method;
+        let graph = MockServer::start(graph_esop_script).await;
+        let yahoo = MockServer::start(fixtures::yahoo_script).await;
+        let server = esop_server(&graph, &yahoo, "false").await;
+        let refused = json!({
+            "error": "GRAPH_WRITES_DISABLED",
+            "message": "Microsoft Graph writes are disabled on this server (EXPENSES_GRAPH_WRITES=false)."
+        });
+
+        let writes = [
+            ("/api/backup/excel", json!({})),
+            ("/api/esop/market/update", json!({})),
+            (
+                "/api/esop/market-values/update",
+                json!({"usdNisRate": 3.7, "currentPriceUsd": 455}),
+            ),
+            (
+                "/api/esop/settings/update",
+                json!({"lockDownDays": 365, "incomeTaxRate": 0.25}),
+            ),
+        ];
+        for (path, body) in writes {
+            let answer = call(
+                &server,
+                Method::POST,
+                path,
+                Some("caller-token"),
+                Some(body),
+            )
+            .await;
+            assert_eq!(answer, (403, refused.clone()), "{path}");
+        }
+        assert!(graph.requests().is_empty(), "a refusal is not an attempt");
+        assert!(yahoo.requests().is_empty(), "nor does it fetch quotes");
+
+        let (status, _) = call(
+            &server,
+            Method::GET,
+            "/api/esop",
+            Some("caller-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(graph
+            .requests()
+            .iter()
+            .all(|request| request.method == "GET"));
+    }
+
+    #[tokio::test]
+    async fn demo_mode_serves_the_esop_and_refuses_the_backup_without_graph() {
+        use reqwest::Method;
+        let graph = MockServer::start(graph_esop_script).await;
+        let yahoo = MockServer::start(fixtures::yahoo_script).await;
+        let server = esop_server(&graph, &yahoo, "true").await;
+        let enabled = server
+            .client
+            .post(server.url("/api/demo"))
+            .header("origin", ORIGIN)
+            .json(&json!({"enabled": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(enabled.status(), 200);
+
+        // Demo mode skips the token gate, so no token is needed.
+        let (status, body) = call(&server, Method::GET, "/api/esop", None, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["assumptions"]["currentPriceUsd"], 430);
+        let (status, body) = call(&server, Method::GET, "/api/esop/status", None, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["source"], "demo");
+        let (status, body) = call(
+            &server,
+            Method::POST,
+            "/api/esop/settings/update",
+            None,
+            Some(json!({"lockDownDays": 365, "incomeTaxRate": 0.25})),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["applied"],
+            json!({"lockDownDays": 365, "incomeTaxRate": 0.25})
+        );
+        let (status, body) = call(
+            &server,
+            Method::POST,
+            "/api/backup/excel",
+            None,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"], "DEMO_MODE_ACTIVE");
+
+        assert!(graph.requests().is_empty());
+        assert!(yahoo.requests().is_empty());
     }
 
     #[tokio::test]

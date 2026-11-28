@@ -3,6 +3,9 @@
 pub mod demo;
 pub mod market;
 pub mod reader;
+#[cfg(test)]
+mod route_tests;
+pub mod routes;
 
 use crate::clock::today_utc;
 use chrono::{DateTime, Utc};

@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod backup;
 pub mod backup_db;
 pub mod cli;
 pub mod clock;
@@ -26,6 +27,8 @@ pub mod schemas;
 pub mod server;
 pub mod zod;
 
+#[cfg(test)]
+mod fixtures;
 #[cfg(test)]
 mod testkit;
 

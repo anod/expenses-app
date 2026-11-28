@@ -60,6 +60,11 @@ impl EsopReader {
         }
     }
 
+    /// Whether the shared Graph client may send non-GET requests.
+    pub fn writes_enabled(&self) -> bool {
+        self.client.writes_enabled()
+    }
+
     pub async fn read(&self, token: &str, overrides: &EsopOverrides) -> Result<Value, ApiError> {
         let reference = self.resolver.resolve(token).await?;
         let used_range = self.fetch_used_range(token, &reference).await?;

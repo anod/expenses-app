@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::clock::Clock;
 use crate::config::{Config, GraphConfig};
 use crate::demo::controller::{lock, SharedRepo};
+use crate::esop::reader::EsopReader;
 use crate::graph::{
     ExcelWriter, GraphClient, GraphClientOptions, GraphReader, SharingUrl, WorkbookResolver,
 };
@@ -18,6 +19,8 @@ pub struct GraphServices {
     pub client: Arc<GraphClient>,
     pub reader: GraphReader,
     pub writer: ExcelWriter,
+    /// Present only when `ESOP_WORKBOOK_URL` is set.
+    pub esop: Option<EsopReader>,
 }
 
 impl GraphServices {
@@ -54,11 +57,24 @@ impl GraphServices {
             graph.worksheet_name.clone(),
             clock.clone(),
         );
+        // The ESOP workbook has its own fixed URL and resolver; it shares the Graph client.
+        let esop = graph.esop_workbook_url.as_ref().map(|url| {
+            EsopReader::new(
+                client.clone(),
+                Arc::new(WorkbookResolver::new(
+                    client.clone(),
+                    SharingUrl::Fixed(Some(url.clone())),
+                )),
+                graph.esop_worksheet_name.clone(),
+                clock.clone(),
+            )
+        });
         let writer = ExcelWriter::new(client.clone(), resolver, clock);
         Ok(Self {
             client,
             reader,
             writer,
+            esop,
         })
     }
 }
@@ -69,6 +85,7 @@ mod tests {
     use crate::clock::fixed_clock;
     use crate::config::load_config;
     use crate::db::{open_memory, StateRepo};
+    use crate::esop::EsopOverrides;
     use crate::model::Settings;
     use crate::testkit::{MockResponse, MockServer, Recorded};
     use chrono::{TimeZone, Utc};
@@ -83,7 +100,7 @@ mod tests {
         fixed_clock(Utc.with_ymd_and_hms(2026, 5, 1, 12, 0, 0).unwrap())
     }
 
-    fn graph_config(graph_base: &str, writes: &str) -> Config {
+    fn graph_env(graph_base: &str, writes: &str) -> HashMap<String, String> {
         let mut env: HashMap<String, String> = HashMap::new();
         for (key, value) in [
             ("EXPENSES_SOURCE", "graph"),
@@ -99,7 +116,11 @@ mod tests {
         ] {
             env.insert(key.to_string(), value.to_string());
         }
-        load_config(&env).unwrap()
+        env
+    }
+
+    fn graph_config(graph_base: &str, writes: &str) -> Config {
+        load_config(&graph_env(graph_base, writes)).unwrap()
     }
 
     fn repo() -> SharedRepo {
@@ -191,11 +212,78 @@ mod tests {
     async fn the_write_switch_reaches_the_client() {
         let server = MockServer::start(script).await;
         for (value, expected) in [("true", true), ("false", false)] {
-            let config = graph_config(&server.origin, value);
+            let mut env = graph_env(&server.origin, value);
+            env.insert("ESOP_WORKBOOK_URL".to_string(), ESOP_URL.to_string());
+            let config = load_config(&env).unwrap();
             let graph = config.graph.clone().unwrap();
             let services = GraphServices::build(&config, &graph, repo(), clock()).unwrap();
             assert_eq!(services.client.writes_enabled(), expected);
             assert_eq!(services.writer.writes_enabled(), expected);
+            assert_eq!(
+                services.esop.as_ref().map(EsopReader::writes_enabled),
+                Some(expected)
+            );
         }
+    }
+
+    const ESOP_URL: &str = "https://onedrive.example/esop";
+
+    fn services_with(server: &MockServer, esop: &[(&str, &str)]) -> GraphServices {
+        let mut env = graph_env(&server.origin, "true");
+        for (key, value) in esop {
+            env.insert(key.to_string(), value.to_string());
+        }
+        let config = load_config(&env).unwrap();
+        let graph = config.graph.clone().unwrap();
+        GraphServices::build(&config, &graph, repo(), clock()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_esop_reader_exists_only_with_an_esop_workbook_url() {
+        let server = MockServer::start(script).await;
+        assert!(services_with(&server, &[]).esop.is_none());
+        assert!(services_with(&server, &[("ESOP_WORKBOOK_URL", "")])
+            .esop
+            .is_none());
+        assert!(services_with(&server, &[("ESOP_WORKBOOK_URL", ESOP_URL)])
+            .esop
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn the_esop_reader_has_its_own_workbook_and_worksheet() {
+        let server = MockServer::start(script).await;
+        let services = services_with(
+            &server,
+            &[
+                ("ESOP_WORKBOOK_URL", ESOP_URL),
+                ("ESOP_WORKSHEET_NAME", "Equity"),
+            ],
+        );
+        let esop = services.esop.as_ref().expect("an ESOP reader");
+        esop.read_meta("token").await.unwrap();
+        // The mock has no worksheet, so the read itself fails; only the request path matters.
+        assert!(esop.read("token", &EsopOverrides::default()).await.is_err());
+
+        let paths: Vec<String> = server
+            .requests()
+            .iter()
+            .map(|request| request.path().to_string())
+            .collect();
+        // The ESOP URL is resolved once (the resolver caches it), never the Settings or
+        // ONEDRIVE_WORKBOOK_URL one.
+        assert_eq!(
+            shares_requests(&server),
+            vec![format!(
+                "/shares/{}/driveItem",
+                crate::graph::resolver::encode_sharing_url(ESOP_URL)
+            )]
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.ends_with("/worksheets('Equity')/usedRange(valuesOnly=true)")),
+            "{paths:?}"
+        );
     }
 }
