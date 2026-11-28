@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
+use axum::handler::Handler;
 use axum::response::Response;
-use axum::Router;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
@@ -36,6 +36,7 @@ use crate::forecast;
 use crate::graph::GraphServices;
 use crate::http::body::{drain, read_json_body};
 use crate::http::express::{api_mount, match_pattern, route_in_router, RouterOutcome};
+use crate::http::static_files::Spa;
 use crate::http::{apply_cors, apply_no_store, is_fresh, not_found_page, Out, Req};
 use crate::jsval::JsVal;
 use crate::paths;
@@ -61,6 +62,8 @@ pub struct AppState {
     /// Yahoo Finance quotes for the ESOP routes (`EXPENSES_MARKET_DATA_BASE_URL` redirects it in
     /// test mode).
     pub market: MarketClient,
+    /// Present only when `SERVE_SPA` is on: `express.static` plus the `index.html` fallback.
+    pub spa: Option<Spa>,
     pub started: Instant,
 }
 
@@ -118,6 +121,15 @@ pub fn build_state(
     };
     let dump_reader = DumpReader::new(paths::resolve(repo_root, &config.dumps_dir), clock.clone());
     let market = MarketClient::new(config.market_data_base_url.as_deref(), clock.clone())?;
+    let spa = if config.serve_spa {
+        let spa_dir = paths::resolve(repo_root, &config.spa_dir)
+            .to_string_lossy()
+            .into_owned();
+        tracing::info!(spa_dir = %spa_dir, "serving SPA static files");
+        Some(Spa::new(&spa_dir))
+    } else {
+        None
+    };
 
     Ok(AppState {
         config,
@@ -129,12 +141,9 @@ pub fn build_state(
         dump_reader,
         graph,
         market,
+        spa,
         started: Instant::now(),
     })
-}
-
-pub fn router(state: Arc<AppState>) -> Router {
-    Router::new().fallback(handle).with_state(state)
 }
 
 /// `app.listen(PORT)`: dual-stack `::` when the host has IPv6, plain IPv4 otherwise.
@@ -161,7 +170,10 @@ pub async fn serve<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    axum::serve(listener, router(state))
+    // `handle` applies every HTTP rule itself, so it is served as a bare service. A `Router`
+    // would add `Content-Length: 0` to the body-less answers, and hyper keeps that header on a
+    // `HEAD` 304 where Node sends none.
+    axum::serve(listener, handle.with_state(state).into_make_service())
         .with_graceful_shutdown(shutdown)
         .await
 }
@@ -309,7 +321,7 @@ async fn route(state: &Arc<AppState>, req: &Req, mount: Option<&str>, body: JsVa
     }
 
     let Some(mount_path) = mount else {
-        return unmatched(state, req);
+        return unmatched(state, req, false).await;
     };
 
     match route_in_router(demo::routes::ROUTES, method, mount_path) {
@@ -402,7 +414,7 @@ async fn route(state: &Arc<AppState>, req: &Req, mount: Option<&str>, body: JsVa
         }
     }
 
-    unmatched(state, req)
+    unmatched(state, req, true).await
 }
 
 /// `GET /api/expenses`: the parsed workbook, live from Graph when the caller passed a Graph token
@@ -465,27 +477,20 @@ async fn read_dump_snapshot(state: &Arc<AppState>) -> ApiResult<Value> {
     run_blocking(move || state.dump_reader.read_latest_snapshot()).await
 }
 
-/// What is left once no route claimed the request: the SPA (not ported yet) or the `404` page.
-fn unmatched(state: &AppState, req: &Req) -> Out {
+/// What is left once no route claimed the request: the SPA (`express.static`, then the
+/// `index.html` fallback, which also answers requests under `/api/` that match a real file) or
+/// the `404` page. `mounted` is true for requests that went through the `/api` mount.
+async fn unmatched(state: &Arc<AppState>, req: &Req, mounted: bool) -> Out {
     let get_like = req.method == "GET" || req.method == "HEAD";
-    if state.config.serve_spa
-        && get_like
-        && !req.path.starts_with("/api/")
-        && req.path != "/healthz"
-    {
-        return not_implemented(req);
+    let spa = match &state.spa {
+        Some(spa) if get_like => spa.clone(),
+        _ => return not_found_page(&req.method, &req.path),
+    };
+    let req = req.clone();
+    match run_blocking(move || Ok(spa.serve(&req, mounted))).await {
+        Ok(out) => out,
+        Err(err) => error_out(&err),
     }
-    not_found_page(&req.method, &req.path)
-}
-
-fn not_implemented(req: &Req) -> Out {
-    Out::json(
-        501,
-        &json!({
-            "error": "NOT_IMPLEMENTED",
-            "message": format!("{} {} is not implemented in the Rust API yet", req.method, req.path),
-        }),
-    )
 }
 
 fn healthz(state: &AppState, req: &Req) -> Out {
