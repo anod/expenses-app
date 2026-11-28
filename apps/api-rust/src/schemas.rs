@@ -565,7 +565,7 @@ pub fn backup_body(cx: &mut Zctx, v: Option<&JsVal>) -> Res<BackupBody> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EsopQuery {
     pub usd_nis_rate: Option<f64>,
     pub current_price_usd: Option<f64>,

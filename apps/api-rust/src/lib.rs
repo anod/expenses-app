@@ -21,6 +21,7 @@ pub mod jsval;
 pub mod logging;
 pub mod model;
 pub mod paths;
+pub mod promise;
 pub mod schemas;
 pub mod server;
 pub mod zod;

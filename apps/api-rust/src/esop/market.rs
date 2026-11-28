@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use reqwest::header::ACCEPT;
 use serde_json::{json, Number, Value};
-use tokio::task::JoinError;
 
 use crate::clock::{iso_millis, Clock};
 use crate::error::ApiError;
@@ -15,6 +14,7 @@ use crate::graph::client::decode_text;
 use crate::jsparse;
 use crate::jsuri::encode_uri_component;
 use crate::jsval::JsVal;
+use crate::promise::promise_all2;
 use crate::zod::js_trim;
 
 pub const YAHOO_CHART_BASE: &str = "https://query1.finance.yahoo.com/v8/finance/chart";
@@ -133,36 +133,7 @@ impl MarketClient {
             let symbol = symbol.to_string();
             tokio::spawn(async move { client.fetch_quote(&symbol).await })
         };
-        let mut a = spawn_one(first);
-        let mut b = spawn_one(second);
-        tokio::select! {
-            biased;
-            done = &mut a => {
-                let quote_a = settled(done)?;
-                let quote_b = settled((&mut b).await)?;
-                Ok((quote_a, quote_b))
-            }
-            done = &mut b => {
-                // When both requests have failed by now, the first one sent settled first in Node.
-                if a.is_finished() {
-                    let quote_a = settled((&mut a).await)?;
-                    let quote_b = settled(done)?;
-                    return Ok((quote_a, quote_b));
-                }
-                let quote_b = settled(done)?;
-                let quote_a = settled((&mut a).await)?;
-                Ok((quote_a, quote_b))
-            }
-        }
-    }
-}
-
-fn settled(
-    done: Result<Result<MarketQuote, ApiError>, JoinError>,
-) -> Result<MarketQuote, ApiError> {
-    match done {
-        Ok(result) => result,
-        Err(_) => Err(ApiError::internal("market data request failed")),
+        promise_all2(spawn_one(first), spawn_one(second)).await
     }
 }
 

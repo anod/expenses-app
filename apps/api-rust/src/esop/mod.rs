@@ -2,6 +2,7 @@
 
 pub mod demo;
 pub mod market;
+pub mod reader;
 
 use crate::clock::today_utc;
 use chrono::{DateTime, Utc};
