@@ -328,16 +328,25 @@ export async function runSuite(isolation, mocks) {
   }
   for (const [key, ok] of graphErrorsPassed) if (ok) passed.add(`${key} :: graph-errors`);
 
-  for (const fault of [500, 'timeout']) {
+  // Both quote orders must pass. Timeout text names no symbol, so it needs no ordering.
+  for (const faults of [[{ status: 500, first: 'stock' }, { status: 500, first: 'fx' }], ['timeout']]) {
     const pair = await openPair('graph', { REQUIRE_AUTH: 'true' });
-    mocks.fault('market', fault);
     try {
-      for (const [method, path] of [['GET', '/api/esop/market'], ['POST', '/api/esop/market/update']]) {
-        await perform(pair, fault === 'timeout' ? 'market-timeout' : 'market-error', method, path, path, {
-          status: fault === 'timeout' ? 504 : 500, ...(method === 'POST' ? { body: {} } : {}),
-        });
+      for (const fault of faults) {
+        mocks.fault('market', fault);
+        const timeout = fault === 'timeout';
+        for (const [method, path] of [['GET', '/api/esop/market'], ['POST', '/api/esop/market/update']]) {
+          await perform(pair, timeout ? 'market-timeout' : 'market-error', method, path, path, {
+            status: timeout ? 504 : fault.status, case: timeout ? '' : `${fault.first}-fails-first`,
+            ...(method === 'POST' ? { body: {} } : {}),
+          });
+          mocks.releaseMarket();
+        }
       }
-    } finally { await closePair(pair); }
+    } finally {
+      mocks.releaseMarket();
+      await closePair(pair);
+    }
   }
 
   // Reopen Rust's actual DB with Node. No export/import or restoring a stale snapshot.

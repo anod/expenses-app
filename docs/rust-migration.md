@@ -58,9 +58,13 @@ The executable modes include auth enabled/disabled, missing/invalid/expired
 tokens, audience/issuer/not-before/version/scope/allowlist failures, real RSA
 signature verification and JWKS rotation. Graph fixtures exercise 401, 403,
 404, 429, 5xx-to-502 and timeout-to-504 handling. Market success, failure and
-timeout are deterministic. The underlying API/shared Vitest suites continue
-to cover calculation and adapter edge cases; no Angular test infrastructure
-is added.
+timeout are deterministic. Because failure text names the failing symbol, an
+HTTP failure answers one quote immediately and holds the other until both APIs
+have responded; both stock-first and FX-first orders must pass. A quote held
+past five seconds fails the case, since the API waited instead of failing fast.
+Timeouts leave both quotes unanswered; their message names no symbol. The
+underlying API/shared Vitest suites continue to cover calculation and adapter
+edge cases; no Angular test infrastructure is added.
 
 ## Run deterministic differential checks
 

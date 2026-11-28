@@ -8,21 +8,31 @@ const makeKey = (kid) => {
   return { ...pair, kid, jwk: { ...pair.publicKey.export({ format: 'jwk' }), kid, alg: 'RS256', use: 'sig' } };
 };
 
-export async function startMocks() {
+export async function startMocks({ marketHoldMs = 5000 } = {}) {
   const keys = [makeKey('fixture-a'), makeKey('fixture-b')];
   let keyIndex = 0;
   const states = {};
+  const held = new Set();
+  const marketError = { error: 'synthetic market failure' };
+  const json = (res, status, body) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+  const releaseMarket = () => {
+    for (const entry of held) {
+      clearTimeout(entry.timer);
+      if (!entry.res.destroyed && !entry.res.writableEnded) json(entry.res, entry.status, marketError);
+    }
+    held.clear();
+  };
   const reset = () => {
+    releaseMarket();
     for (const side of ['node', 'rust']) states[side] = {
       sheets: { Sheet1: workbookDump().usedRange, ESOP: esopRange() },
       graphFault: null, marketFault: null, graphCalls: 0, writes: 0, unexpected: 0,
     };
   };
   reset();
-  const json = (res, status, body) => {
-    res.writeHead(status, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(body));
-  };
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
@@ -31,9 +41,22 @@ export async function startMocks() {
       const state = states[side];
       if (!state) return json(res, 404, { error: 'UNKNOWN_FIXTURE_SIDE' });
       if (kind === 'market') {
-        if (state.marketFault === 'timeout') return;
-        if (state.marketFault) return json(res, state.marketFault, { error: 'synthetic market failure' });
+        const fault = state.marketFault;
+        if (fault === 'timeout') return;
         const symbol = decodeURIComponent(rest.join('/'));
+        if (fault) {
+          if ((symbol === 'USDILS=X' ? 'fx' : 'stock') === fault.first) return json(res, fault.status, marketError);
+          // Error text names the symbol, so the other quote is held until the API has answered.
+          // Otherwise Promise.all/join would report whichever failure the scheduler delivers first.
+          const entry = { res, status: fault.status };
+          entry.timer = setTimeout(() => {
+            held.delete(entry);
+            state.unexpected++; // The API waited for the held quote instead of failing fast.
+            if (!res.destroyed && !res.writableEnded) json(res, fault.status, marketError);
+          }, marketHoldMs);
+          held.add(entry);
+          return;
+        }
         return json(res, 200, { chart: { result: [{ meta: {
           regularMarketPrice: symbol === 'USDILS=X' ? 3.5 : 25, currency: symbol === 'USDILS=X' ? 'ILS' : 'USD',
         } }] } });
@@ -111,8 +134,15 @@ export async function startMocks() {
   });
   const address = server.address();
   return {
-    origin: `http://127.0.0.1:${address.port}`, states, reset,
-    fault(kind, value) { for (const state of Object.values(states)) state[`${kind}Fault`] = value; },
+    origin: `http://127.0.0.1:${address.port}`, states, reset, releaseMarket,
+    fault(kind, value) {
+      if (kind === 'market' && value !== null && value !== 'timeout' &&
+          !(Number.isInteger(value?.status) && ['stock', 'fx'].includes(value?.first))) {
+        throw new Error('Market failures must declare which quote fails first');
+      }
+      releaseMarket();
+      for (const state of Object.values(states)) state[`${kind}Fault`] = value;
+    },
     rotate() { keyIndex = 1; },
     token(overrides = {}) {
       const now = Math.floor(Date.now() / 1000);
@@ -123,6 +153,7 @@ export async function startMocks() {
       return `${unsigned}.${sign('RSA-SHA256', Buffer.from(unsigned), key.privateKey).toString('base64url')}`;
     },
     async close() {
+      releaseMarket();
       server.closeAllConnections();
       await new Promise((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
     },

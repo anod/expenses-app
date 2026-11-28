@@ -6,6 +6,7 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { assertReadOnlyRequest, compareResponses, difference, IdMap, readResponse } from './compare.mjs';
 import { assertIsolated, backupDatabase } from './isolation.mjs';
 import { coverageReport, endpoints, repoRoot, requiredGates, verifyInventory } from './inventory.mjs';
@@ -135,6 +136,29 @@ test('mock writes affect only their own workbook; unsupported paths never succee
     assert.equal(mocks.states.node.unexpected, 1);
     mocks.fault('graph', 403);
     assert.equal((await fetch(`${mocks.origin}/rust${path}`, { headers: { Authorization: `Bearer ${graphToken}` } })).status, 403);
+  } finally { await mocks.close(); }
+});
+
+test('market failures are ordered so the reported symbol never depends on scheduling', async () => {
+  const mocks = await startMocks({ marketHoldMs: 200 });
+  const quote = (side, symbol) => fetch(`${mocks.origin}/${side}/market/${encodeURIComponent(symbol)}`)
+    .then((response) => ({ symbol, status: response.status }));
+  try {
+    assert.throws(() => mocks.fault('market', 500));
+    assert.throws(() => mocks.fault('market', { status: 500, first: 'either' }));
+    for (const [first, fast, slow] of [['stock', 'MSFT', 'USDILS=X'], ['fx', 'USDILS=X', 'MSFT']]) {
+      mocks.fault('market', { status: 500, first });
+      const held = quote('node', slow);
+      const settled = await Promise.race([quote('node', fast), held.then(() => 'held-answered')]);
+      assert.deepEqual(settled, { symbol: fast, status: 500 });
+      assert.equal(await Promise.race([held.then(() => 'held-answered'), delay(50, 'held')]), 'held');
+      mocks.releaseMarket();
+      assert.deepEqual(await held, { symbol: slow, status: 500 });
+    }
+    assert.equal(mocks.states.node.unexpected, 0);
+    const slow = await quote('rust', 'MSFT');
+    assert.equal(slow.status, 500);
+    assert.equal(mocks.states.rust.unexpected, 1);
   } finally { await mocks.close(); }
 });
 
