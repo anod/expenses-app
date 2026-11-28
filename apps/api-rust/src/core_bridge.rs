@@ -62,6 +62,11 @@ pub fn parse_used_range(dump: Value, fetched_at: Option<&str>) -> Result<Value, 
     expenses_core::parse_used_range_json(dump, fetched_at).map_err(core_message)
 }
 
+/// V8 `Date.parse(text)`: epoch milliseconds, or `None` for NaN.
+pub fn js_date_parse(text: &str) -> Option<f64> {
+    expenses_core::js_date::js_date_parse(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

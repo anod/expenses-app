@@ -4,6 +4,7 @@ pub mod config;
 pub mod core_bridge;
 pub mod db;
 pub mod error;
+pub mod http;
 pub mod ids;
 pub mod jsfmt;
 pub mod jsparse;

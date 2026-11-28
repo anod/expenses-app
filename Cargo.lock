@@ -223,6 +223,7 @@ dependencies = [
  "chrono",
  "dotenvy",
  "expenses-core",
+ "http-body-util",
  "httpdate",
  "mime_guess",
  "percent-encoding",
