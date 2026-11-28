@@ -39,16 +39,13 @@ impl StateRepo {
     pub fn get_account(&self) -> Result<Account> {
         let row = self
             .conn
-            .query_row(
-                "SELECT bank_balance, as_of FROM account WHERE id = 1",
-                [],
-                |row| {
-                    Ok(Account {
-                        bank_balance: row.get(0)?,
-                        as_of: row.get(1)?,
-                    })
-                },
-            )
+            .prepare_cached("SELECT bank_balance, as_of FROM account WHERE id = 1")?
+            .query_row([], |row| {
+                Ok(Account {
+                    bank_balance: row.get(0)?,
+                    as_of: row.get(1)?,
+                })
+            })
             .optional()?;
         Ok(row.unwrap_or_else(|| Account {
             bank_balance: 0.0,
@@ -68,7 +65,7 @@ impl StateRepo {
     // ---- credit cards ----
 
     pub fn list_cards(&self) -> Result<Vec<CreditCard>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, name, current_debit, as_of, billing_day_of_month, excel_owned, mode FROM credit_card",
         )?;
         let rows = stmt.query_map([], card_from_row)?;
@@ -106,7 +103,7 @@ impl StateRepo {
     pub fn list_pots(&self) -> Result<Vec<SavingsPot>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, balance, as_of FROM savings_pot ORDER BY name")?;
+            .prepare_cached("SELECT id, name, balance, as_of FROM savings_pot ORDER BY name")?;
         let rows = stmt.query_map([], |row| {
             Ok(SavingsPot {
                 id: row.get(0)?,
@@ -147,7 +144,7 @@ impl StateRepo {
     // ---- ledger ----
 
     pub fn list_ledger(&self) -> Result<Vec<LedgerEntry>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, description, amount, channel, date, status, recurring_id, occurrence_key FROM ledger_entry",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -213,7 +210,7 @@ impl StateRepo {
     pub fn list_recurring(&self) -> Result<Vec<RecurringTemplate>> {
         let mut skips: HashMap<String, Vec<String>> = HashMap::new();
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT recurring_id, occurrence_date FROM recurring_skip ORDER BY occurrence_date",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -224,7 +221,7 @@ impl StateRepo {
                 skips.entry(id).or_default().push(date);
             }
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, description, amount, channel, cadence, day, day_of_week, start_date, end_date, \
              month_end_policy, full_price FROM recurring_template",
         )?;
@@ -334,25 +331,24 @@ impl StateRepo {
     pub fn get_settings(&self) -> Result<Settings> {
         let row = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT threshold, timezone, horizon_months, currency, workbook_url, esop_stock_symbol, \
                  esop_fx_symbol, budget_monthly, budget_remaining, budget_as_of FROM settings WHERE id = 1",
-                [],
-                |row| {
-                    Ok(SettingsRow {
-                        threshold: row.get(0)?,
-                        timezone: row.get(1)?,
-                        horizon_months: row.get(2)?,
-                        currency: row.get(3)?,
-                        workbook_url: row.get(4)?,
-                        esop_stock_symbol: row.get(5)?,
-                        esop_fx_symbol: row.get(6)?,
-                        budget_monthly: row.get(7)?,
-                        budget_remaining: row.get(8)?,
-                        budget_as_of: row.get(9)?,
-                    })
-                },
-            )
+            )?
+            .query_row([], |row| {
+                Ok(SettingsRow {
+                    threshold: row.get(0)?,
+                    timezone: row.get(1)?,
+                    horizon_months: row.get(2)?,
+                    currency: row.get(3)?,
+                    workbook_url: row.get(4)?,
+                    esop_stock_symbol: row.get(5)?,
+                    esop_fx_symbol: row.get(6)?,
+                    budget_monthly: row.get(7)?,
+                    budget_remaining: row.get(8)?,
+                    budget_as_of: row.get(9)?,
+                })
+            })
             .optional()?;
         let Some(row) = row else {
             return Ok(Settings::defaults());
