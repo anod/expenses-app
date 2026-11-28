@@ -7,7 +7,10 @@ phases) caches and edits it.
 ## Stack
 
 - **packages/shared** — TypeScript contracts + workbook parser (vitest).
-- **apps/api** — Express + Pino API serving the parsed workbook snapshot.
+- **apps/api-rust** + **crates/expenses-core** — Rust (axum + SQLite) API and
+  calculation engine. This is the production API shipped in the Docker image.
+- **apps/api** — legacy Express + Pino API. Kept as the local dev server, the
+  parity baseline the Rust API is tested against, and the rollback image.
 - **apps/web** — Angular 21 standalone PWA (signals, OnPush, `@switch`/`@for`).
 - **scripts/test-graph-connection.mjs** — MSAL device-code flow that dumps
   the workbook used range to `dumps/dump-<timestamp>.json`. Phase-0 tooling.
@@ -17,8 +20,11 @@ phases) caches and edits it.
 ```
 .
 ├── apps/
-│   ├── api/      Express server reading the latest dump
+│   ├── api-rust/ Rust API (production)
+│   ├── api/      Legacy Express API (dev server + parity baseline)
 │   └── web/      Angular table view
+├── crates/
+│   └── expenses-core/  Rust forecast + workbook/ESOP parsing engine
 ├── packages/
 │   └── shared/   Types + parser shared by api and web
 ├── scripts/      Standalone Graph tooling (auth + dump)
@@ -63,6 +69,11 @@ npm run dev
 
 This spawns the API (`:4000`) and Angular dev server (`:4200`) concurrently.
 Open <http://localhost:4200>.
+
+`npm run dev` uses the legacy Node API, which matches the Rust API on every
+parity gate. To run the production Rust API instead (needs a Rust toolchain),
+start `cargo run -p expenses-api` and `npm run dev -w @expenses/web`; it reads
+the same `.env`.
 
 The API can run in either of two modes, controlled by `EXPENSES_SOURCE` in
 your `.env`:
@@ -191,19 +202,21 @@ and never affect the real DB or Excel workbook.
 | Command | Effect |
 | --- | --- |
 | `npm test` | Run all workspace tests (shared parser + API graph layer) |
+| `cargo test --locked --workspace` | Rust API + core tests (needs a Rust toolchain) |
 | `npm run build` | Build all workspaces |
 | `npm run test:connection` | Smoke-test the Microsoft Graph connection (no dump) |
-| `npm --workspace @expenses/api run backup:db` | Online SQLite backup (used by deploy cron) |
+| `docker exec expenses expenses-api backup-db` | Online SQLite backup in production (used by deploy cron) |
 
 ## Deployment
 
 Production deployment is covered in [`docs/deploy.md`](docs/deploy.md):
-Docker image, Proxmox LXC bootstrap, Tailscale-served TLS, and backups.
+Docker image (Rust API + SPA, `Dockerfile.rust`), Proxmox LXC bootstrap,
+Tailscale-served TLS, backups, and rollback to the legacy Node image.
 
-The opt-in [Rust migration tooling](docs/rust-migration.md) provides a
-source-checked endpoint inventory, isolated differential suite, separate
-loopback side deployment, and rollback rehearsal. It does not replace the
-Node production compose configuration.
+[`docs/rust-migration.md`](docs/rust-migration.md) covers the endpoint
+inventory, the Node-vs-Rust differential suite (`npm run parity:e2e`), the
+isolated side deployment, and the rollback procedure. Any API change must land
+in `apps/api-rust`; keep `apps/api` in step while it is the parity baseline.
 
 ## Roadmap
 

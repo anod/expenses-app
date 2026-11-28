@@ -3,10 +3,11 @@
 Single-instance personal deployment. One Docker container in an unprivileged
 Proxmox LXC, exposed only over the user's tailnet via `tailscale serve`.
 
-The opt-in [Rust migration runbook](rust-migration.md) covers strict endpoint
-parity, isolated snapshot comparisons, `Dockerfile.rust` / `compose.rust.yml`,
-and same-database rollback rehearsal. Node remains the default production
-deployment described below.
+The image is the Rust API + Angular SPA built from `Dockerfile.rust`. The
+legacy Node image (`Dockerfile.app`) is kept only as a rollback target; see
+[§7.1](#71-rolling-back-to-the-legacy-node-image). The
+[Rust migration runbook](rust-migration.md) covers endpoint parity, isolated
+snapshot comparisons, and the same-database rollback rehearsal.
 
 ## Topology
 
@@ -187,9 +188,10 @@ the public internet. The default plan keeps the app tailnet-only.
 ## 6. Backups (local rollback)
 
 The bootstrap script installs a daily cron at 03:00 UTC that runs
-`backup-db.js` inside the container, writing online SQLite snapshots to
+`expenses-api backup-db` inside the container, writing online SQLite snapshots to
 `/opt/expenses/data/backups/`. Retention defaults to the last 14 files
-(override with `BACKUP_RETENTION` in `.env.prod`).
+(override with `BACKUP_RETENTION` in `.env.prod`). Run it by hand with
+`docker exec expenses expenses-api backup-db`.
 
 To restore: `docker compose -f compose.deploy.yml stop`, copy the chosen
 backup over `data/expenses.db`, then `up -d`.
@@ -217,6 +219,28 @@ cd /opt/expenses && ./scripts/update.sh
 The `/data` volume persists across updates; the migrations runner
 reapplies any new schema files on boot.
 
+**Upgrading an install that still runs the Node image.** `update.sh` does not
+refresh `compose.deploy.yml`, and the old copy has a `node`-based healthcheck
+that the Rust image cannot run. Before the first Rust update, take a backup
+(`docker exec expenses node /app/apps/api/dist/scripts/backup-db.js`), fetch
+the current `compose.deploy.yml` from `main`, and replace the backup cron line
+with the one in `scripts/bootstrap-lxc.sh` (re-running the bootstrap script
+does this). The Rust API opens the same `/data/expenses.db` and schema.
+
+### 7.1 Rolling back to the legacy Node image
+
+Before switching, record the running image digest
+(`docker inspect expenses --format '{{.Image}}'`) and tag it locally, for
+example `docker tag <digest> expenses-app:node-rollback`. Every published
+build is also on GHCR as `ghcr.io/anod/expenses-app:sha-<commit>`.
+
+To roll back: take a backup with `expenses-api backup-db`, then
+`EXPENSES_IMAGE=expenses-app:node-rollback docker compose -f compose.deploy.yml up -d`.
+Node opens the database the Rust API wrote; the rollback rehearsal in
+[rust-migration.md](rust-migration.md) checks exactly that. Point the backup
+cron back at `node /app/apps/api/dist/scripts/backup-db.js` while Node runs.
+Restoring an older backup is a separate decision that loses later writes.
+
 ## 8. Demo mode
 
 Demo mode is toggled from the in-app **Settings** page. When on, the API
@@ -239,6 +263,10 @@ or to take screenshots. Excel sync is disabled while demo mode is on.
 | Healthcheck reports unhealthy | App took >start_period to boot | Raise `start_period` in compose |
 
 ## Files added in Phase 3
+
+Since the Rust cutover, CI builds the image from `Dockerfile.rust`, and the
+backup cron runs `expenses-api backup-db`. The list below records the original
+Phase-3 Node deployment files.
 
 - `Dockerfile.app` — multi-stage build (build → prune → runtime).
 - `Dockerfile.graph-tester` — renamed Phase-0 file (graph connection test).

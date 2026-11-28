@@ -1,5 +1,7 @@
 # =============================================================================
-# Production image: Express API + built Angular SPA in one container.
+# LEGACY Node image: Express API + built Angular SPA in one container.
+# Production now ships Dockerfile.rust. This image is kept only as the
+# rollback target and the parity baseline (see docs/rust-migration.md).
 # Multi-stage:
 #   build   — installs all deps, compiles workspaces, prunes dev deps.
 #   runtime — slim node:22 with only built output and prod node_modules.

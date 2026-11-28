@@ -1,17 +1,26 @@
 # Copilot instructions for `expenses`
 
 Small web app around a OneDrive Excel workbook: parses it via Microsoft Graph,
-serves it through Express, edits via an Angular PWA. npm workspaces monorepo.
+serves it through a Rust API (production) or the legacy Express API (dev +
+parity baseline), edits via an Angular PWA. npm workspaces + Cargo workspace.
 
 ## Workspaces
 
 - `packages/shared` — TypeScript contracts + workbook parser (no runtime deps).
   Imported by both API and web as `@expenses/shared`.
-- `apps/api` — Express + Pino, `better-sqlite3` for state, MSAL via Graph.
-  Validates bearer tokens with `jose` (JWKS); never stores user tokens.
+- `apps/api-rust` — **production API** (axum/hyper, rusqlite, ring JWT/JWKS),
+  binary `expenses-api` (`serve` | `healthcheck` | `backup-db`). Built by
+  `Dockerfile.rust`, which CI publishes as `ghcr.io/anod/expenses-app`.
+- `crates/expenses-core` — Rust forecast engine + workbook/ESOP parsers
+  (ports of `packages/shared` and the API's forecast code, incl. JS/V8 date
+  quirks in `js_date.rs`).
+- `apps/api` — legacy Express + Pino, `better-sqlite3` for state, MSAL via Graph.
+  Validates bearer tokens with `jose` (JWKS); never stores user tokens. Kept
+  as `npm run dev` server, parity baseline, and rollback image (`Dockerfile.app`).
 - `apps/web` — Angular 21 standalone, signals, zoneless, OnPush, `@switch`/`@for`,
   service worker (`ngsw-worker.js`), MSAL.js (auth-code + PKCE), `sessionStorage`.
 - `scripts/test-graph-connection.mjs` — device-code MSAL dumper (Phase-0 tooling).
+- `scripts/api-parity.mjs` + `scripts/parity/` — Node-vs-Rust differential suite.
 
 ## Commands
 
@@ -28,7 +37,11 @@ Run from the repo root unless noted.
 | Single vitest file | `npm run -s test --workspace=apps/api -- src/auth.test.ts` |
 | Single test by name | append `-- -t "pattern"` to a workspace `test` command |
 | Dump workbook to `dumps/` | `npm run dump` |
-| SQLite online backup | `npm --workspace @expenses/api run backup:db` |
+| SQLite online backup (dev, Node) | `npm --workspace @expenses/api run backup:db` |
+| SQLite online backup (production) | `docker exec expenses expenses-api backup-db` |
+| Rust tests (API + core) | `cargo test --locked --workspace` |
+| Rust release binary | `cargo build --release --locked -p expenses-api` |
+| Node-vs-Rust parity gates | `npm run parity:e2e` (needs the Node API built and `PARITY_RUST_BINARY`) |
 
 Web has no test runner wired up; Angular `ng test` is not configured. Don't
 add one unless asked.
@@ -45,6 +58,11 @@ add one unless asked.
 
 ## Architecture (the parts that span files)
 
+- **Rust serves production; Node is the reference.** Every API behavior change
+  must land in `apps/api-rust` (and `crates/expenses-core` for calculations),
+  mirrored in `apps/api` while it remains the parity baseline, with
+  `npm run parity:e2e` passing. Paths below name the Node files; the Rust
+  modules use matching names under `apps/api-rust/src`.
 - **Two data sources, one API.** `EXPENSES_SOURCE` selects between `dump`
   (reads newest `dumps/dump-*.json` via `dumpReader.ts`) and `graph` (live,
   via `graph/graphClient.ts` + `graph/workbookResolver.ts`). `config.ts` /
@@ -56,7 +74,8 @@ add one unless asked.
   token verbatim to Graph. No server-side token storage; do not introduce any.
 - **SQLite as state, not source of truth for the workbook.** `apps/api/src/db`
   uses `better-sqlite3`; schema lives in `apps/api/migrations/NNN-*.sql` applied
-  in order by `openDb.ts`. Add new schema as the next-numbered migration; do
+  in order by `openDb.ts`. The Rust API embeds the same files at build time
+  (`apps/api-rust/build.rs`). Add new schema as the next-numbered migration; do
   not edit prior ones.
 - **Historical `excel:` IDs.** Rows seeded from the workbook use deterministic
   IDs prefixed `excel:`; non-`excel:` IDs are user-created. The DB is now the

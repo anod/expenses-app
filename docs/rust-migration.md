@@ -1,9 +1,13 @@
 # Rust parity, side deployment, and rollback
 
-**Node remains production.** Nothing here changes `compose.deploy.yml`,
-`compose.build.yml`, `Dockerfile.app`, the Node server, the production volume,
-or the proxy. The Rust image/compose file are opt-in. A passing reference
-self-test is **not** Rust parity and a read-only match is **not** a cutover gate.
+**Rust is production.** CI publishes `Dockerfile.rust` as
+`ghcr.io/anod/expenses-app`, and `compose.deploy.yml` runs it (see
+[deploy.md](deploy.md)). The Node API in `apps/api` stays as the parity baseline
+and the rollback image (`Dockerfile.app`). Keep both APIs in step and keep
+these gates green until the Node source is retired. A passing reference
+self-test is **not** Rust parity and a read-only match is **not** a release gate.
+`compose.rust.yml` remains a separate, isolated side deployment for testing
+candidates; it never touches the production volume or the proxy.
 
 ## Endpoint inventory and gate
 

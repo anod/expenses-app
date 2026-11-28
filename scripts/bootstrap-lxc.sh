@@ -107,10 +107,11 @@ if ! tailscale serve status 2>/dev/null | grep -q '4000'; then
 fi
 
 # ---------- Backup cron ------------------------------------------------------
-CRON_LINE='0 3 * * * docker exec expenses node /app/apps/api/dist/scripts/backup-db.js >> /var/log/expenses-backup.log 2>&1'
-if ! crontab -l 2>/dev/null | grep -q 'backup-db.js'; then
+# Replaces any earlier backup line (e.g. the legacy Node `backup-db.js` one).
+CRON_LINE='0 3 * * * docker exec expenses expenses-api backup-db >> /var/log/expenses-backup.log 2>&1'
+if ! crontab -l 2>/dev/null | grep -qxF "$CRON_LINE"; then
   log "Installing daily backup cron (03:00 UTC)"
-  ( crontab -l 2>/dev/null; echo "$CRON_LINE" ) | crontab -
+  ( crontab -l 2>/dev/null | grep -v 'docker exec expenses .*backup-db' || true; echo "$CRON_LINE" ) | crontab -
 fi
 
 log "Done."

@@ -1,3 +1,9 @@
+# =============================================================================
+# Production image: Rust API (apps/api-rust) + built Angular SPA in one
+# container. CI publishes it as ghcr.io/anod/expenses-app. Node is used only to
+# build the SPA; the runtime has no Node. Dockerfile.app is the legacy Node
+# image, kept as the rollback and parity baseline.
+# =============================================================================
 ARG NODE_IMAGE=node:22-bookworm-slim
 ARG RUST_IMAGE=rust:1-bookworm
 
@@ -28,9 +34,13 @@ COPY apps/api/migrations apps/api/migrations
 RUN cargo build --release --locked -p expenses-api
 
 FROM debian:bookworm-slim AS runtime
-LABEL org.opencontainers.image.title="expenses-api-rust" \
+LABEL org.opencontainers.image.title="expenses-app" \
+      org.opencontainers.image.description="Personal cash-flow forecasting app (Angular SPA + Rust API + OneDrive Excel via Microsoft Graph)." \
       org.opencontainers.image.source="https://github.com/anod/expenses-app" \
-      org.opencontainers.image.description="Opt-in Rust API and Angular SPA; Graph writes disabled by default"
+      org.opencontainers.image.url="https://github.com/anod/expenses-app" \
+      org.opencontainers.image.documentation="https://github.com/anod/expenses-app/blob/main/docs/deploy.md" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.vendor="anod"
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/* \
@@ -47,8 +57,7 @@ ENV NODE_ENV=production \
     SERVE_SPA=true \
     SPA_DIR=/app/apps/web/dist/web/browser \
     DB_PATH=/data/expenses.db \
-    DUMPS_DIR=/data/dumps \
-    EXPENSES_GRAPH_WRITES=false
+    DUMPS_DIR=/data/dumps
 USER expenses
 EXPOSE 4000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
