@@ -1,5 +1,6 @@
 pub mod clock;
 pub mod config;
+pub mod core_bridge;
 pub mod db;
 pub mod error;
 pub mod ids;
