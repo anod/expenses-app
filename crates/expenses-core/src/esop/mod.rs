@@ -1,5 +1,5 @@
-use crate::{workbook::MONTHS, CoreError, IsoDate};
-use chrono::Days;
+use crate::{workbook::MONTHS, CoreError};
+use chrono::{Days, NaiveDate};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 
@@ -12,12 +12,13 @@ pub struct EsopUnlock {
     pub amount: f64,
 }
 
+/// Field order follows the object the TS workbook parser builds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EsopGrant {
     pub id: String,
-    pub grant_date: String,
     pub grant_price_usd: f64,
+    pub grant_date: String,
     pub amount: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unlocks: Option<Vec<EsopUnlock>>,
@@ -141,7 +142,7 @@ fn iso_shape(s: &str) -> bool {
         })
 }
 
-fn parse_date(s: &str) -> Option<IsoDate> {
+fn parse_date(s: &str) -> Option<NaiveDate> {
     if !iso_shape(s) {
         return None;
     }
@@ -154,7 +155,7 @@ fn parse_date(s: &str) -> Option<IsoDate> {
         return None;
     }
     // ECMAScript ISO timestamps permit overflow within the 1..31 day field.
-    IsoDate::from_ymd_opt(year, month, 1)?.checked_add_days(Days::new(u64::from(day - 1)))
+    NaiveDate::from_ymd_opt(year, month, 1)?.checked_add_days(Days::new(u64::from(day - 1)))
 }
 
 pub fn esop_unlock_label(s: &str) -> String {
@@ -176,11 +177,22 @@ fn tax_rate(gross: f64, net: f64) -> Option<f64> {
     (gross != 0.0).then(|| 1.0 - net / gross)
 }
 
+/// `Math.max(0, x)`, which keeps NaN where `f64::max` would return 0.
+fn js_max0(x: f64) -> f64 {
+    if x.is_nan() {
+        f64::NAN
+    } else if x > 0.0 {
+        x
+    } else {
+        0.0
+    }
+}
+
 fn value_grant(
     grant: &EsopGrant,
     held_amount: f64,
     a: &EsopMarketAssumptions,
-    date: IsoDate,
+    date: NaiveDate,
 ) -> Result<EsopComputedGrant, CoreError> {
     let grant_date = parse_date(&grant.grant_date).ok_or_else(|| {
         CoreError(format!(
@@ -196,11 +208,12 @@ fn value_grant(
     } else {
         a.income_tax_rate
     };
-    let stock_tax_nis = (held_amount
-        * (a.current_price_usd - grant.grant_price_usd)
-        * a.usd_nis_rate
-        * stock_tax_rate)
-        .max(0.0);
+    let stock_tax_nis = js_max0(
+        held_amount
+            * (a.current_price_usd - grant.grant_price_usd)
+            * a.usd_nis_rate
+            * stock_tax_rate,
+    );
     let net_nis = gross_nis - income_tax_nis - stock_tax_nis;
     Ok(EsopComputedGrant {
         grant: grant.clone(),

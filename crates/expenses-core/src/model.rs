@@ -1,6 +1,139 @@
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 
-pub type IsoDate = chrono::NaiveDate;
+/// A `YYYY-MM-DD` date kept verbatim, like the TS `IsoDate` string.
+///
+/// Deserialization does not validate: stored values such as `2026-02-30` round-trip
+/// unchanged. Ordering is JS string comparison (`compareIso`), and the date helpers
+/// in [`crate::dates`] reproduce the JS `Date.UTC` normalization the TS code relies on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct IsoDate(String);
+
+impl IsoDate {
+    /// Wraps a stored or client-supplied value without any validation.
+    pub fn from_raw(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+
+    /// `^\d{4}-\d{2}-\d{2}$` with ASCII digits, the API schema's `isoDate` shape.
+    pub fn is_shape_valid(s: &str) -> bool {
+        let b = s.as_bytes();
+        b.len() == 10
+            && b.iter().enumerate().all(|(i, c)| match i {
+                4 | 7 => *c == b'-',
+                _ => c.is_ascii_digit(),
+            })
+    }
+
+    /// Shape-valid and a real proleptic Gregorian date (years 0000-9999).
+    pub fn is_calendar_valid(s: &str) -> bool {
+        Self::calendar_parts(s).is_some()
+    }
+
+    /// The calendar date, or `None` for shape- or calendar-invalid values.
+    pub fn to_naive(&self) -> Option<chrono::NaiveDate> {
+        Self::calendar_parts(&self.0)
+    }
+
+    fn calendar_parts(s: &str) -> Option<chrono::NaiveDate> {
+        if !Self::is_shape_valid(s) {
+            return None;
+        }
+        let (y, m, d) = (
+            s[0..4].parse().ok()?,
+            s[5..7].parse().ok()?,
+            s[8..10].parse().ok()?,
+        );
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+    }
+}
+
+impl Ord for IsoDate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        crate::dates::compare_iso(&self.0, &other.0)
+    }
+}
+impl PartialOrd for IsoDate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl From<String> for IsoDate {
+    fn from(raw: String) -> Self {
+        Self(raw)
+    }
+}
+impl From<&str> for IsoDate {
+    fn from(raw: &str) -> Self {
+        Self(raw.to_owned())
+    }
+}
+impl From<&String> for IsoDate {
+    fn from(raw: &String) -> Self {
+        Self(raw.clone())
+    }
+}
+impl From<chrono::NaiveDate> for IsoDate {
+    fn from(date: chrono::NaiveDate) -> Self {
+        Self(date.format("%Y-%m-%d").to_string())
+    }
+}
+impl From<IsoDate> for String {
+    fn from(date: IsoDate) -> Self {
+        date.0
+    }
+}
+impl std::str::FromStr for IsoDate {
+    type Err = crate::CoreError;
+    /// Shape check only (like `parseIso`); calendar-invalid values are accepted.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if Self::is_shape_valid(s) {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(crate::CoreError(format!("invalid ISO date: {s}")))
+        }
+    }
+}
+impl std::fmt::Display for IsoDate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl AsRef<str> for IsoDate {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+impl std::ops::Deref for IsoDate {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+impl PartialEq<str> for IsoDate {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+impl PartialEq<&str> for IsoDate {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+impl PartialEq<String> for IsoDate {
+    fn eq(&self, other: &String) -> bool {
+        &self.0 == other
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -152,8 +285,8 @@ pub struct LedgerEntry {
     pub occurrence_key: Option<String>,
 }
 
-pub fn occurrence_key_of(id: &str, date: IsoDate) -> String {
-    format!("{id}@{date}")
+pub fn occurrence_key_of(recurring_id: &str, date: impl AsRef<str>) -> String {
+    format!("{recurring_id}@{}", date.as_ref())
 }
 
 #[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
@@ -339,5 +472,15 @@ pub struct ForecastResult {
     pub cards: Vec<CardForecast>,
     pub pots: Vec<PotForecast>,
     pub spending_budget: Option<SpendingBudgetForecast>,
+    /// Emitted as `{ asOf, bankBalance }`, the TS result literal's key order.
+    #[serde(serialize_with = "serialize_result_account")]
     pub account: Account,
+}
+
+fn serialize_result_account<S: serde::Serializer>(a: &Account, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
+    let mut out = s.serialize_struct("Account", 2)?;
+    out.serialize_field("asOf", &a.as_of)?;
+    out.serialize_field("bankBalance", &a.bank_balance)?;
+    out.end()
 }
