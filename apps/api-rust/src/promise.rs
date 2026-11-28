@@ -2,7 +2,8 @@
 //!
 //! JavaScript issues both requests at once, settles with the first failure and leaves the other
 //! request running unobserved. Spawned tasks give the same behaviour: dropping a `JoinHandle`
-//! detaches the task instead of cancelling it.
+//! detaches the task instead of cancelling it. The server's runtime is single-threaded (see
+//! `cli::runtime`), so the tasks start, and answer, in argument order like the JavaScript calls.
 
 use tokio::task::{JoinError, JoinHandle};
 

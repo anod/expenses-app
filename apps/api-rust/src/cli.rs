@@ -97,12 +97,31 @@ pub async fn healthcheck(url: &str, timeout: Duration) -> Result<(), String> {
     }
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime, String> {
-    tokio::runtime::Builder::new_multi_thread()
+/// One thread runs every task, as the single JavaScript thread of the original does. Tasks then
+/// start in the order they were spawned, which decides who wins when two requests started
+/// together fail together (`Promise.all` in the ESOP routes): a multi-thread runtime starts the
+/// newest task first and would report the failure of the second request.
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .thread_stack_size(WORKER_STACK_SIZE)
         .build()
         .map_err(|err| format!("could not start the async runtime: {err}"))
+}
+
+/// The runtime polls its tasks on the thread that calls `block_on`, so the server gets a thread
+/// with an explicit stack size instead of whatever the main thread was given.
+fn on_server_thread(
+    work: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let thread = std::thread::Builder::new()
+        .name("expenses-api".to_string())
+        .stack_size(WORKER_STACK_SIZE)
+        .spawn(work)
+        .map_err(|err| format!("could not start the server thread: {err}"))?;
+    thread
+        .join()
+        .unwrap_or_else(|_| Err("the server thread panicked".to_string()))
 }
 
 fn serve_command() -> Result<(), String> {
@@ -111,7 +130,7 @@ fn serve_command() -> Result<(), String> {
     config::load_dotenv_files(&mut env, &[repo_root.join(".env").as_path()]);
     let config = config::load_config(&env).map_err(|err| err.to_string())?;
     logging::init(&config.log_level, &config.node_env);
-    runtime()?.block_on(server::run(config, repo_root))
+    on_server_thread(move || runtime()?.block_on(server::run(config, repo_root)))
 }
 
 fn healthcheck_command(url: Option<&str>) -> Result<(), String> {
@@ -210,5 +229,43 @@ mod tests {
             "http://127.0.0.1:4000/healthz"
         );
         assert_eq!(healthcheck_url(Some("http://h/z"), Some("1")), "http://h/z");
+    }
+
+    #[test]
+    fn the_runtime_starts_spawned_tasks_in_spawn_order() {
+        use std::sync::{Arc, Mutex};
+        use tokio::runtime::{Handle, RuntimeFlavor};
+
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let order = started.clone();
+        runtime().unwrap().block_on(async move {
+            assert_eq!(
+                Handle::current().runtime_flavor(),
+                RuntimeFlavor::CurrentThread
+            );
+            let tasks: Vec<_> = (0..6)
+                .map(|n| {
+                    let started = order.clone();
+                    tokio::spawn(async move { started.lock().unwrap().push(n) })
+                })
+                .collect();
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+        assert_eq!(*started.lock().unwrap(), vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn the_server_thread_reports_the_result_and_a_panic() {
+        assert_eq!(on_server_thread(|| Ok(())), Ok(()));
+        assert_eq!(
+            on_server_thread(|| Err("boom".to_string())),
+            Err("boom".to_string())
+        );
+        assert_eq!(
+            on_server_thread(|| panic!("nope")),
+            Err("the server thread panicked".to_string())
+        );
     }
 }

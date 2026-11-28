@@ -523,6 +523,27 @@ mod tests {
         assert_eq!(server.requests().len(), 2);
     }
 
+    async fn both_quotes_fail_at_once() -> String {
+        let server = MockServer::start(|_| MockResponse::text(500, "boom")).await;
+        let err = client_for(&server, 2000)
+            .fetch_pair("MSFT", "USDILS=X")
+            .await
+            .unwrap_err();
+        message(err)
+    }
+
+    /// The route handler runs inside a spawned task of the server's runtime, so the test does too.
+    #[test]
+    fn when_both_fail_at_once_the_first_symbol_is_reported() {
+        let text = crate::cli::runtime()
+            .unwrap()
+            .block_on(async { tokio::spawn(both_quotes_fail_at_once()).await.unwrap() });
+        assert_eq!(
+            text,
+            "Yahoo Finance quote failed for MSFT: 500 Internal Server Error"
+        );
+    }
+
     #[tokio::test]
     async fn the_earlier_failure_is_reported_whichever_symbol_it_is() {
         for (slow, expected) in [("USDILS", "MSFT"), ("MSFT", "USDILS=X")] {
