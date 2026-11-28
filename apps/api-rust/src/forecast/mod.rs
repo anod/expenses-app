@@ -5,7 +5,7 @@ pub mod compute;
 pub mod routes;
 
 pub use compute::compute_forecast;
-pub use routes::{handle, Route, ROUTES};
+pub use routes::{handle, Read, Route, ROUTES};
 
 #[cfg(test)]
 mod tests;

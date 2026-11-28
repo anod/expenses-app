@@ -363,6 +363,12 @@ async fn route(state: &Arc<AppState>, req: &Req, mount: Option<&str>, body: JsVa
                     Err(err) => error_out(&err),
                 };
             }
+            if let Some(read) = handler.plain_read() {
+                return match run_blocking(move || read_entity(&demo, read)).await {
+                    Ok(out) => out,
+                    Err(err) => error_out(&err),
+                };
+            }
             return json_result(
                 run_blocking(move || {
                     let repo = demo.repo();
@@ -555,6 +561,14 @@ fn get_forecast(demo: &DemoController) -> ApiResult<Out> {
         200,
         forecast::compute::serialize_forecast(&result)?,
     ))
+}
+
+/// The plain `GET` reads (`/account`, `/cards`, `/pots`, `/ledger`, `/recurring`, `/settings`),
+/// serialized straight from the rows read under the repository lock.
+fn read_entity(demo: &DemoController, read: forecast::Read) -> ApiResult<Out> {
+    let repo = demo.repo();
+    let body = read.json(&lock(&repo))?;
+    Ok(Out::json_bytes(200, body))
 }
 
 fn json_result(result: ApiResult<Value>) -> Out {

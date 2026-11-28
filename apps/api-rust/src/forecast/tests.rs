@@ -13,7 +13,9 @@ use crate::http::express::{route_in_router, RouterOutcome};
 use crate::jsfmt;
 use crate::jsparse;
 use crate::jsval::JsVal;
-use crate::model::{Account, BudgetSlot, CreditCard, LedgerEntry, SavingsPot, SpendingBudget};
+use crate::model::{
+    Account, BudgetSlot, CreditCard, LedgerEntry, SavingsPot, Settings, SpendingBudget,
+};
 use chrono::{TimeZone, Utc};
 use serde_json::{json, Value};
 
@@ -1207,6 +1209,153 @@ fn reads_return_the_stored_state() {
     let pots = ok(&repo, Route::GetPots, &[], "{}");
     assert_eq!(pots[0]["id"], "a");
     assert_eq!(pots[1]["id"], "b");
+}
+
+/// The server sends the plain reads from `Read::json` (rows straight to JSON text); `handle`
+/// (rows through a `Value` tree) defines what that text must be, byte for byte.
+fn assert_typed_reads_match(repo: &StateRepo, stage: &str) {
+    let mut served = 0;
+    for def in ROUTES {
+        let plain = def.method == "get" && def.handler != Route::GetForecast;
+        assert_eq!(
+            def.handler.plain_read().is_some(),
+            plain,
+            "{:?}",
+            def.handler
+        );
+        let Some(read) = def.handler.plain_read() else {
+            continue;
+        };
+        let typed = String::from_utf8(read.json(repo).unwrap()).unwrap();
+        let expected = wire(&ok(repo, def.handler, &[], "{}"));
+        assert_eq!(typed, expected, "{stage}: {:?}", def.handler);
+        served += 1;
+    }
+    assert_eq!(served, 6);
+}
+
+#[test]
+fn the_typed_reads_are_byte_identical_to_the_value_path() {
+    let repo = repo();
+    assert_typed_reads_match(&repo, "empty");
+
+    set_account(&repo, -0.0);
+    assert_typed_reads_match(&repo, "negative zero balance");
+    set_account(&repo, -1234.5);
+
+    let awkward = "q\"uote \\ back\nline\ttab\u{1}\u{1f}\u{7f} é \u{2028}\u{1F600} דביט";
+    for (id, debit, billing_day, excel_owned, mode) in [
+        ("c3", 0.1 + 0.2, 31, false, None),
+        ("c1", 1e21, 5, true, Some("credit")),
+        ("c2", 1e-7, 1, false, Some("debit")),
+    ] {
+        repo.upsert_card(&CreditCard {
+            id: id.to_string(),
+            name: format!("{awkward} {id}"),
+            current_debit: debit,
+            as_of: TODAY.to_string(),
+            billing_day_of_month: billing_day,
+            excel_owned,
+            mode: mode.map(str::to_string),
+        })
+        .unwrap();
+    }
+    for (id, name, balance) in [
+        ("p2", "Zed", 12.0),
+        ("p1", "alpha", 0.5),
+        ("p3", awkward, 1e21),
+    ] {
+        repo.upsert_pot(&SavingsPot {
+            id: id.to_string(),
+            name: name.to_string(),
+            balance,
+            as_of: TODAY.to_string(),
+        })
+        .unwrap();
+    }
+    assert_typed_reads_match(&repo, "cards and pots");
+
+    post_recurring(
+        &repo,
+        "wk",
+        "weekly",
+        -205.0,
+        "bank",
+        WEEKLY_FRIDAY,
+        "2026-06-05",
+    );
+    post_recurring(
+        &repo,
+        "mo",
+        "monthly",
+        -1500.5,
+        "cc:c1",
+        MONTHLY_5,
+        "2026-06-05",
+    );
+    post_recurring(
+        &repo,
+        "mp",
+        "prediction",
+        -99.99,
+        "savings:p1",
+        MONTHLY_PREDICTION,
+        "2026-06-01",
+    );
+    ok(
+        &repo,
+        Route::PostRecurring,
+        &[],
+        r#"{"id":"inst","description":"ארנונה","amount":-638.59,"channel":"bank","cadence":{"kind":"monthly","day":2,"monthEndPolicy":"clamp"},"startDate":"2026-06-02","endDate":"2027-05-02","fullPrice":-7663.1}"#,
+    );
+    for (id, date) in [
+        ("wk", "2026-06-12"),
+        ("wk", "2026-06-19"),
+        ("mo", "2026-07-05"),
+    ] {
+        ok(&repo, Route::PostSkip, &[id, date], "{}");
+    }
+
+    let mut override_row = ledger_entry("o1", "weekly", -250.0, "bank", "2026-06-26", "pending");
+    override_row.recurring_id = Some("wk".to_string());
+    override_row.occurrence_key = Some("wk@2026-06-26".to_string());
+    for row in [
+        ledger_entry("l1", awkward, -2345.67, "bank", "2026-06-02", "pending"),
+        ledger_entry("l2", "integral", 100.0, "bank", "2026-06-03", "cleared"),
+        ledger_entry("l3", "sum", 0.1 + 0.2, "cc:c1", "2026-02-30", "pending"),
+        ledger_entry("l4", "big", 1e21, "savings:p1", "2026-06-04", "cleared"),
+        ledger_entry("l5", "tiny", -1e-7, "bank", "2026-06-04", "pending"),
+        ledger_entry("l6", "zero", -0.0, "bank", "2026-06-04", "pending"),
+        override_row,
+    ] {
+        repo.upsert_ledger(&row).unwrap();
+    }
+    assert_typed_reads_match(&repo, "recurring and ledger");
+
+    // A stored settings row always carries `spendingBudget` (an object or null); the defaults
+    // do not, and an empty `workbookUrl` is not echoed.
+    let mut settings = Settings::defaults();
+    settings.threshold = 1234.5;
+    settings.timezone = "UTC".to_string();
+    settings.horizon_months = 24;
+    for (stage, budget, url) in [
+        ("stored settings", BudgetSlot::Null, None),
+        (
+            "a spending budget and a workbook url",
+            BudgetSlot::Set(SpendingBudget {
+                monthly_allowance: 1000.25,
+                remaining: 0.1 + 0.2,
+                as_of: TODAY.to_string(),
+            }),
+            Some("https://example.test/workbook"),
+        ),
+        ("an empty workbook url", BudgetSlot::Null, Some("")),
+    ] {
+        settings.spending_budget = budget;
+        settings.workbook_url = url.map(str::to_string);
+        repo.upsert_settings(&settings).unwrap();
+        assert_typed_reads_match(&repo, stage);
+    }
 }
 
 // ---- settings quirks ----

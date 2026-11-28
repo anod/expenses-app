@@ -15,6 +15,7 @@ use crate::db::StateRepo;
 use crate::error::{ApiError, ApiResult};
 use crate::http::express::RouteDef;
 use crate::ids::uuid_v4;
+use crate::jsfmt;
 use crate::jsval::JsVal;
 use crate::model::{
     Account, BudgetSlot, Cadence, CreditCard, LedgerEntry, RecurringTemplate, SavingsPot,
@@ -94,8 +95,60 @@ pub const ROUTES: &[RouteDef<Route>] = &[
 const SKIP_CONFLICT_MESSAGE: &str = "A cleared ledger override exists for this occurrence. \
      Un-clear it before marking the occurrence as skipped.";
 
+/// The `GET` routes that only read one entity or list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Read {
+    Account,
+    Cards,
+    Pots,
+    Ledger,
+    Recurring,
+    Settings,
+}
+
+impl Route {
+    /// The read [`Read::json`] serves for this route; every other route goes through [`handle`].
+    pub fn plain_read(self) -> Option<Read> {
+        match self {
+            Route::GetAccount => Some(Read::Account),
+            Route::GetCards => Some(Read::Cards),
+            Route::GetPots => Some(Read::Pots),
+            Route::GetLedger => Some(Read::Ledger),
+            Route::GetRecurring => Some(Read::Recurring),
+            Route::GetSettings => Some(Read::Settings),
+            _ => None,
+        }
+    }
+}
+
+impl Read {
+    /// The response body [`handle`] produces for the matching route, byte for byte
+    /// (`jsfmt::to_vec` of its `Value`), but serialized straight from the stored rows: the
+    /// `Value` tree of a long ledger costs more to build and drop than the rows cost to write.
+    pub fn json(self, repo: &StateRepo) -> ApiResult<Vec<u8>> {
+        match self {
+            Read::Account => text(&repo.get_account()?, 64),
+            Read::Cards => list(&repo.list_cards()?, 192),
+            Read::Pots => list(&repo.list_pots()?, 128),
+            Read::Ledger => list(&repo.list_ledger()?, 160),
+            Read::Recurring => list(&repo.list_recurring()?, 320),
+            Read::Settings => text(&repo.get_settings()?, 256),
+        }
+    }
+}
+
+/// A JSON array of `items`, with room for about `row_size` bytes of text per item.
+fn list<T: Serialize>(items: &[T], row_size: usize) -> ApiResult<Vec<u8>> {
+    text(items, 2 + items.len() * row_size)
+}
+
+fn text<T: Serialize + ?Sized>(value: &T, capacity: usize) -> ApiResult<Vec<u8>> {
+    jsfmt::to_vec_with_capacity(value, capacity).map_err(|err| ApiError::Internal(err.to_string()))
+}
+
 /// Runs one matched route. `params` are the decoded path parameters in pattern order and `body`
-/// is the parsed request body (`{}` when the request had none).
+/// is the parsed request body (`{}` when the request had none). The plain reads are served by
+/// [`Read::json`] in production; their arms here are the definition it is tested against.
 pub fn handle(route: Route, params: &[String], body: &JsVal, repo: &StateRepo) -> ApiResult<Value> {
     match route {
         Route::GetAccount => to_json(&repo.get_account()?),
