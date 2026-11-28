@@ -35,5 +35,10 @@ percent-encoding = "2"
 url = "2"
 http-body-util = "0.1"
 
+# SHA-1 for the weak ETags: the SHA-NI implementation is used where the CPU has it (found at run
+# time); ring hashes everywhere else.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+sha1 = "0.10"
+
 [dev-dependencies]
 tempfile = "3"
