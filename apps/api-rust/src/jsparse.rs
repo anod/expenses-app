@@ -159,7 +159,10 @@ impl<'a> Parser<'a> {
 
     fn is_special_source(&self) -> bool {
         let s = String::from_utf16_lossy(self.src);
-        matches!(s.as_str(), "[object Object]" | "NaN" | "Infinity" | "undefined")
+        matches!(
+            s.as_str(),
+            "[object Object]" | "NaN" | "Infinity" | "undefined"
+        )
     }
 
     /// `ReportUnexpectedToken(token, errorMessage)`.
@@ -184,12 +187,18 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 if self.is_special_source() {
-                    return format!("\"{}\" is not valid JSON", String::from_utf16_lossy(self.src));
+                    return format!(
+                        "\"{}\" is not valid JSON",
+                        String::from_utf16_lossy(self.src)
+                    );
                 }
                 let len = self.src.len();
                 let ch = self.sub(pos, pos + 1);
                 if len < 21 {
-                    format!("Unexpected token '{ch}', \"{}\" is not valid JSON", self.sub(0, len))
+                    format!(
+                        "Unexpected token '{ch}', \"{}\" is not valid JSON",
+                        self.sub(0, len)
+                    )
                 } else if pos < 10 {
                     format!(
                         "Unexpected token '{ch}', \"{}\"... is not valid JSON",
@@ -355,7 +364,10 @@ impl<'a> Parser<'a> {
     }
 
     fn number_text(&self, start: usize) -> f64 {
-        let text: String = self.src[start..self.pos].iter().map(|&c| c as u8 as char).collect();
+        let text: String = self.src[start..self.pos]
+            .iter()
+            .map(|&c| c as u8 as char)
+            .collect();
         text.parse::<f64>().unwrap_or(f64::NAN)
     }
 
@@ -582,7 +594,10 @@ mod tests {
             err("[1,2"),
             "Expected ',' or ']' after array element in JSON at position 4 (line 1 column 5)"
         );
-        assert_eq!(err("[1,]"), "Unexpected token ']', \"[1,]\" is not valid JSON");
+        assert_eq!(
+            err("[1,]"),
+            "Unexpected token ']', \"[1,]\" is not valid JSON"
+        );
         assert_eq!(err("[}"), "Unexpected token '}', \"[}\" is not valid JSON");
         assert_eq!(
             err("{]"),
@@ -645,15 +660,30 @@ mod tests {
 
     #[test]
     fn strict_mode_masks_non_container_bodies() {
-        assert_eq!(err("abc"), "Unexpected token 'a', \"abc\" is not valid JSON");
-        assert_eq!(err("\t\t\tz"), "Unexpected token 'z', \"\t\t\tz\" is not valid JSON");
+        assert_eq!(
+            err("abc"),
+            "Unexpected token 'a', \"abc\" is not valid JSON"
+        );
+        assert_eq!(
+            err("\t\t\tz"),
+            "Unexpected token 'z', \"\t\t\tz\" is not valid JSON"
+        );
         assert_eq!(
             err(&"x".repeat(34)),
-            format!("Unexpected token 'x', \"{}\"... is not valid JSON", "x".repeat(10))
+            format!(
+                "Unexpected token 'x', \"{}\"... is not valid JSON",
+                "x".repeat(10)
+            )
         );
-        assert_eq!(err("null"), "Unexpected token 'n', \"null\" is not valid JSON");
+        assert_eq!(
+            err("null"),
+            "Unexpected token 'n', \"null\" is not valid JSON"
+        );
         assert_eq!(err("  \n"), "Unexpected end of JSON input");
-        assert_eq!(err("[object Object]"), "\"[object Object]\" is not valid JSON");
+        assert_eq!(
+            err("[object Object]"),
+            "\"[object Object]\" is not valid JSON"
+        );
     }
 
     #[test]
@@ -681,13 +711,27 @@ mod tests {
                 ("a".into(), JsVal::Num(25.0)),
                 (
                     "b".into(),
-                    JsVal::Arr(vec![JsVal::Bool(true), JsVal::Null, JsVal::Str("xA".into())])
+                    JsVal::Arr(vec![
+                        JsVal::Bool(true),
+                        JsVal::Null,
+                        JsVal::Str("xA".into())
+                    ])
                 ),
             ])
         );
         assert_eq!(ok(""), JsVal::empty_object());
-        assert_eq!(ok("{\"n\":-0}").get("n").and_then(JsVal::as_f64).map(f64::is_sign_negative), Some(true));
-        assert!(ok("{\"n\":1e999}").get("n").and_then(JsVal::as_f64).unwrap().is_infinite());
+        assert_eq!(
+            ok("{\"n\":-0}")
+                .get("n")
+                .and_then(JsVal::as_f64)
+                .map(f64::is_sign_negative),
+            Some(true)
+        );
+        assert!(ok("{\"n\":1e999}")
+            .get("n")
+            .and_then(JsVal::as_f64)
+            .unwrap()
+            .is_infinite());
     }
 
     #[test]

@@ -109,7 +109,10 @@ mod tests {
         assert_eq!(number_to_string(1.5e-7), "1.5e-7");
         assert_eq!(number_to_string(1e21), "1e+21");
         assert_eq!(number_to_string(1e20), "100000000000000000000");
-        assert_eq!(number_to_string(12345678901234567890.123), "12345678901234567000");
+        assert_eq!(
+            number_to_string(12345678901234567890.123),
+            "12345678901234567000"
+        );
         assert_eq!(number_to_string(f64::MAX), "1.7976931348623157e+308");
         assert_eq!(number_to_string(-f64::MAX), "-1.7976931348623157e+308");
         assert_eq!(number_to_string(5e-324), "5e-324");

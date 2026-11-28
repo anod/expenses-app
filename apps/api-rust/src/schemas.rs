@@ -125,7 +125,11 @@ fn nonnegative_finite_s(cx: &mut Zctx, v: Option<&JsVal>) -> Res<f64> {
 fn int_range(cx: &mut Zctx, v: Option<&JsVal>, min: f64, max: f64) -> Res<i64> {
     let value = cx.number(
         v,
-        &[NumCheck::Int, NumCheck::Min(min, true), NumCheck::Max(max, true)],
+        &[
+            NumCheck::Int,
+            NumCheck::Min(min, true),
+            NumCheck::Max(max, true),
+        ],
     )?;
     Ok(value as i64)
 }
@@ -149,7 +153,10 @@ pub fn account_input(cx: &mut Zctx, v: Option<&JsVal>) -> Res<AccountInput> {
     let (Ok(bank_balance), Ok(as_of)) = (bank_balance, as_of) else {
         return Err(Abort);
     };
-    Ok(AccountInput { bank_balance, as_of })
+    Ok(AccountInput {
+        bank_balance,
+        as_of,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -174,14 +181,8 @@ pub fn card_input(cx: &mut Zctx, v: Option<&JsVal>) -> Res<CardInput> {
     let mode = cx.field(obj, "mode", |cx, v| {
         cx.optional(v, |cx, v| cx.enum_of(v, &["credit", "debit"]))
     });
-    let (
-        Ok(id),
-        Ok(name),
-        Ok(current_debit),
-        Ok(as_of),
-        Ok(billing_day_of_month),
-        Ok(mode),
-    ) = (id, name, current_debit, as_of, billing_day_of_month, mode)
+    let (Ok(id), Ok(name), Ok(current_debit), Ok(as_of), Ok(billing_day_of_month), Ok(mode)) =
+        (id, name, current_debit, as_of, billing_day_of_month, mode)
     else {
         return Err(Abort);
     };
@@ -463,7 +464,9 @@ fn symbol_s(cx: &mut Zctx, v: Option<&JsVal>) -> Res<String> {
 
 pub fn settings_input(cx: &mut Zctx, v: Option<&JsVal>) -> Res<SettingsInput> {
     let obj = cx.object(v)?;
-    let threshold = cx.field(obj, "threshold", |cx, v| cx.optional(v, nonnegative_finite_s));
+    let threshold = cx.field(obj, "threshold", |cx, v| {
+        cx.optional(v, nonnegative_finite_s)
+    });
     let timezone = cx.field(obj, "timezone", |cx, v| cx.optional(v, id_s));
     let horizon_months = cx.field(obj, "horizonMonths", |cx, v| {
         cx.optional(v, |cx, v| int_range(cx, v, 1.0, 24.0))
@@ -596,8 +599,19 @@ pub fn esop_query(cx: &mut Zctx, v: Option<&JsVal>) -> Res<EsopQuery> {
             cx.string(v, &[StrCheck::Regex(iso_date_ok, None)])
         })
     });
-    let (Ok(usd_nis_rate), Ok(current_price_usd), Ok(lock_down_days), Ok(income_tax_rate), Ok(as_of)) =
-        (usd_nis_rate, current_price_usd, lock_down_days, income_tax_rate, as_of)
+    let (
+        Ok(usd_nis_rate),
+        Ok(current_price_usd),
+        Ok(lock_down_days),
+        Ok(income_tax_rate),
+        Ok(as_of),
+    ) = (
+        usd_nis_rate,
+        current_price_usd,
+        lock_down_days,
+        income_tax_rate,
+        as_of,
+    )
     else {
         return Err(Abort);
     };
@@ -704,7 +718,9 @@ mod tests {
 
     #[test]
     fn card_type_errors_keep_zod_key_order() {
-        let body = js(r#"{"id":5,"name":5,"currentDebit":"x","asOf":[],"billingDayOfMonth":"x","mode":5}"#);
+        let body = js(
+            r#"{"id":5,"name":5,"currentDebit":"x","asOf":[],"billingDayOfMonth":"x","mode":5}"#,
+        );
         assert_eq!(
             issues(parse(&body, card_input)),
             concat!(
@@ -778,7 +794,10 @@ mod tests {
             )),
             recurring_input,
         ));
-        assert!(both.contains(r#""too_big""#) && both.contains("either `cadence`"), "{both}");
+        assert!(
+            both.contains(r#""too_big""#) && both.contains("either `cadence`"),
+            "{both}"
+        );
     }
 
     #[test]
@@ -801,21 +820,30 @@ mod tests {
             r#"[{"code":"invalid_type","expected":"object","received":"null","path":["cadence"],"message":"Expected object, received null"}]"#
         );
         assert_eq!(
-            issues(parse(&base(r#"{"kind":"monthly","day":32,"monthEndPolicy":"x"}"#), recurring_input)),
+            issues(parse(
+                &base(r#"{"kind":"monthly","day":32,"monthEndPolicy":"x"}"#),
+                recurring_input
+            )),
             concat!(
                 r#"[{"code":"too_big","maximum":31,"type":"number","inclusive":true,"exact":false,"message":"Number must be less than or equal to 31","path":["cadence","day"]},"#,
                 r#"{"received":"x","code":"invalid_literal","expected":"clamp","path":["cadence","monthEndPolicy"],"message":"Invalid literal value, expected \"clamp\""}]"#,
             )
         );
         assert_eq!(
-            issues(parse(&base(r#"{"kind":"weekly","dayOfWeek":-1.5}"#), recurring_input)),
+            issues(parse(
+                &base(r#"{"kind":"weekly","dayOfWeek":-1.5}"#),
+                recurring_input
+            )),
             concat!(
                 r#"[{"code":"invalid_type","expected":"integer","received":"float","message":"Expected integer, received float","path":["cadence","dayOfWeek"]},"#,
                 r#"{"code":"too_small","minimum":0,"type":"number","inclusive":true,"exact":false,"message":"Number must be greater than or equal to 0","path":["cadence","dayOfWeek"]}]"#,
             )
         );
-        let parsed = parse(&base(r#"{"kind":"monthly_prediction","extra":1}"#), recurring_input)
-            .expect("extra keys are stripped");
+        let parsed = parse(
+            &base(r#"{"kind":"monthly_prediction","extra":1}"#),
+            recurring_input,
+        )
+        .expect("extra keys are stripped");
         assert_eq!(parsed.cadence, Some(CadenceInput::MonthlyPrediction));
         let monthly = parse(&base(r#"{"kind":"monthly","day":5}"#), recurring_input).unwrap();
         assert_eq!(
@@ -870,7 +898,9 @@ mod tests {
             r#"[{"code":"custom","message":"recurringId and occurrenceKey must be both set or both null","path":[]}]"#
         );
         let empty = issues(parse(
-            &js(&format!(r#"{{{ok},"channel":"bank","recurringId":"","occurrenceKey":""}}"#)),
+            &js(&format!(
+                r#"{{{ok},"channel":"bank","recurringId":"","occurrenceKey":""}}"#
+            )),
             ledger_input,
         ));
         assert_eq!(
@@ -926,7 +956,11 @@ mod tests {
 
     #[test]
     fn settings_workbook_url_and_budget_states() {
-        let trimmed = parse(&js(r#"{"workbookUrl":"  https://x.example/a  "}"#), settings_input).unwrap();
+        let trimmed = parse(
+            &js(r#"{"workbookUrl":"  https://x.example/a  "}"#),
+            settings_input,
+        )
+        .unwrap();
         assert_eq!(trimmed.workbook_url.as_deref(), Some("https://x.example/a"));
         let cleared = parse(&js(r#"{"workbookUrl":"   "}"#), settings_input).unwrap();
         assert_eq!(cleared.workbook_url.as_deref(), Some(""));
@@ -954,7 +988,9 @@ mod tests {
     fn spending_budget_issues() {
         assert_eq!(
             issues(parse(
-                &js(r#"{"spendingBudget":{"monthlyAllowance":-1,"remaining":0.001,"asOf":"2026-02-30"}}"#),
+                &js(
+                    r#"{"spendingBudget":{"monthlyAllowance":-1,"remaining":0.001,"asOf":"2026-02-30"}}"#
+                ),
                 settings_input
             )),
             concat!(
@@ -1026,7 +1062,10 @@ mod tests {
             r#"[{"code":"invalid_type","expected":"number","received":"nan","path":["usdNisRate"],"message":"Expected number, received nan"}]"#
         );
         assert_eq!(
-            issues(parse(&js(r#"{"usdNisRate":"0","lockDownDays":"","asOf":"xx"}"#), esop_query)),
+            issues(parse(
+                &js(r#"{"usdNisRate":"0","lockDownDays":"","asOf":"xx"}"#),
+                esop_query
+            )),
             concat!(
                 r#"[{"code":"too_small","minimum":0,"type":"number","inclusive":false,"exact":false,"message":"Number must be greater than 0","path":["usdNisRate"]},"#,
                 r#"{"code":"too_small","minimum":0,"type":"number","inclusive":false,"exact":false,"message":"Number must be greater than 0","path":["lockDownDays"]},"#,
@@ -1062,7 +1101,10 @@ mod tests {
             )
         );
         assert_eq!(
-            issues(parse(&js(r#"{"lockDownDays":1,"incomeTaxRate":2}"#), workbook_settings_body)),
+            issues(parse(
+                &js(r#"{"lockDownDays":1,"incomeTaxRate":2}"#),
+                workbook_settings_body
+            )),
             r#"[{"code":"too_big","maximum":1,"type":"number","inclusive":true,"exact":false,"message":"Number must be less than or equal to 1","path":["incomeTaxRate"]}]"#
         );
     }
@@ -1070,13 +1112,28 @@ mod tests {
     #[test]
     fn predicates() {
         assert!(iso_date_ok("2026-02-30") && iso_date_ok("0000-00-00"));
-        assert!(!iso_date_ok("2026-02-30\n") && !iso_date_ok("2026-2-03") && !iso_date_ok("٢٠٢٦-٠٢-٣٠"));
+        assert!(
+            !iso_date_ok("2026-02-30\n") && !iso_date_ok("2026-2-03") && !iso_date_ok("٢٠٢٦-٠٢-٣٠")
+        );
         assert!(channel_ok("bank") && channel_ok("cc:x") && channel_ok("savings:a b"));
-        assert!(!channel_ok("bank ") && !channel_ok("cc:") && !channel_ok("savings:\r") && !channel_ok("x"));
+        assert!(
+            !channel_ok("bank ")
+                && !channel_ok("cc:")
+                && !channel_ok("savings:\r")
+                && !channel_ok("x")
+        );
         assert!(is_calendar_valid("2000-02-29") && is_calendar_valid("0000-02-29"));
         assert!(!is_calendar_valid("1900-02-29") && !is_calendar_valid("2026-02-30"));
-        assert!(!is_calendar_valid("2026-13-01") && !is_calendar_valid("2026-00-10") && !is_calendar_valid("2026-01-00"));
-        assert!(is_spending_budget_amount(0.0) && is_spending_budget_amount(90.01) && is_spending_budget_amount(0.29));
+        assert!(
+            !is_calendar_valid("2026-13-01")
+                && !is_calendar_valid("2026-00-10")
+                && !is_calendar_valid("2026-01-00")
+        );
+        assert!(
+            is_spending_budget_amount(0.0)
+                && is_spending_budget_amount(90.01)
+                && is_spending_budget_amount(0.29)
+        );
         assert!(!is_spending_budget_amount(-0.01) && !is_spending_budget_amount(0.001));
         assert!(!is_spending_budget_amount(f64::INFINITY) && !is_spending_budget_amount(1e300));
         assert!(!is_spending_budget_amount(1e14));

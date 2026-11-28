@@ -15,7 +15,11 @@ fn main() {
             if !name.ends_with(".sql") {
                 return None;
             }
+            // Same filter as the Node runner: /^\d+-.*\.sql$/
             let digits: String = name.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() || !name[digits.len()..].starts_with('-') {
+                return None;
+            }
             let version = digits.parse::<i64>().ok()?;
             Some((version, name, path))
         })

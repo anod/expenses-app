@@ -83,20 +83,14 @@ pub fn utf16_len(text: &str) -> usize {
 fn is_js_whitespace(c: char) -> bool {
     matches!(
         c,
-        '\t' | '\n'
-            | '\u{000b}'
-            | '\u{000c}'
-            | '\r'
-            | ' '
-            | '\u{00a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-            | '\u{feff}'
+        '\t' | '\n' | '\u{000b}' | '\u{000c}' | '\r' | ' ' | '\u{00a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
     )
 }
 
@@ -507,7 +501,10 @@ impl Zctx {
     ) -> Res<T> {
         let mut dirty: Option<(T, Vec<Value>)> = None;
         let mut failures: Vec<Vec<Value>> = Vec::new();
-        for option in [Box::new(first) as Box<dyn FnOnce(&mut Self, Option<&JsVal>) -> Res<T>>, Box::new(second)] {
+        for option in [
+            Box::new(first) as Box<dyn FnOnce(&mut Self, Option<&JsVal>) -> Res<T>>,
+            Box::new(second),
+        ] {
             let saved = std::mem::take(&mut self.issues);
             let result = option(self, v);
             let issues = std::mem::replace(&mut self.issues, saved);
@@ -628,9 +625,9 @@ fn parse_radix(digits: &str, radix: u32) -> f64 {
             return value as f64;
         }
     }
-    digits
-        .chars()
-        .fold(0.0, |acc, c| acc * f64::from(radix) + f64::from(c.to_digit(radix).unwrap_or(0)))
+    digits.chars().fold(0.0, |acc, c| {
+        acc * f64::from(radix) + f64::from(c.to_digit(radix).unwrap_or(0))
+    })
 }
 
 /// `[+-]? (digits [. digits?]? | . digits) ([eE] [+-]? digits)?`
@@ -719,7 +716,14 @@ mod tests {
                 cx.string(v, &[StrCheck::Min(1), StrCheck::Max(3)])
             });
             let day = cx.field(obj, "day", |cx, v| {
-                cx.number(v, &[NumCheck::Int, NumCheck::Min(1.0, true), NumCheck::Max(31.0, true)])
+                cx.number(
+                    v,
+                    &[
+                        NumCheck::Int,
+                        NumCheck::Min(1.0, true),
+                        NumCheck::Max(31.0, true),
+                    ],
+                )
             });
             let amount = cx.field(obj, "amount", |cx, v| {
                 cx.number(v, &[NumCheck::Min(0.0, false), NumCheck::Finite])
@@ -730,7 +734,10 @@ mod tests {
             Ok(())
         };
         assert_eq!(
-            issues_json(parse(&val(r#"{"name":"abcd","day":0.5,"amount":0}"#), schema)),
+            issues_json(parse(
+                &val(r#"{"name":"abcd","day":0.5,"amount":0}"#),
+                schema
+            )),
             concat!(
                 r#"[{"code":"too_big","maximum":3,"type":"string","inclusive":true,"exact":false,"message":"String must contain at most 3 character(s)","path":["name"]},"#,
                 r#"{"code":"invalid_type","expected":"integer","received":"float","message":"Expected integer, received float","path":["day"]},"#,
@@ -764,7 +771,10 @@ mod tests {
             Ok(())
         };
         assert_eq!(
-            issues_json(parse(&val(r#"{"mode":"x","policy":null,"b":1,"a":2}"#), schema)),
+            issues_json(parse(
+                &val(r#"{"mode":"x","policy":null,"b":1,"a":2}"#),
+                schema
+            )),
             concat!(
                 r#"[{"received":"x","code":"invalid_enum_value","options":["credit","debit"],"path":["mode"],"message":"Invalid enum value. Expected 'credit' | 'debit', received 'x'"},"#,
                 r#"{"received":null,"code":"invalid_literal","expected":"clamp","path":["policy"],"message":"Invalid literal value, expected \"clamp\""},"#,
@@ -784,7 +794,9 @@ mod tests {
             cx.field(obj, "url", |cx, v| {
                 cx.union(
                     v,
-                    |cx, v| cx.optional(v, |cx, v| cx.string(v, &[StrCheck::Trim, StrCheck::Max(3)])),
+                    |cx, v| {
+                        cx.optional(v, |cx, v| cx.string(v, &[StrCheck::Trim, StrCheck::Max(3)]))
+                    },
                     |cx, v| cx.literal_str(v, "").map(|()| Some(String::new())),
                 )
             })
@@ -802,7 +814,10 @@ mod tests {
             issues_json(parse(&val(r#"{"url":"abcdef"}"#), schema)),
             r#"[{"code":"too_big","maximum":3,"type":"string","inclusive":true,"exact":false,"message":"String must contain at most 3 character(s)","path":["url"]}]"#
         );
-        assert_eq!(parse(&val(r#"{"url":"  ab  "}"#), schema).unwrap(), Some("ab".to_string()));
+        assert_eq!(
+            parse(&val(r#"{"url":"  ab  "}"#), schema).unwrap(),
+            Some("ab".to_string())
+        );
         assert_eq!(parse(&val(r#"{}"#), schema).unwrap(), None);
     }
 
@@ -829,7 +844,10 @@ mod tests {
         assert_eq!(run(r#"{"v":"nan"}"#), (None, None, 1));
         assert_eq!(run(r#"{}"#), (None, None, 1));
         let thrown = run(r#"{"v":{"toString":1}}"#);
-        assert_eq!(thrown.1.as_deref(), Some("Cannot convert object to primitive value"));
+        assert_eq!(
+            thrown.1.as_deref(),
+            Some("Cannot convert object to primitive value")
+        );
     }
 
     #[test]
