@@ -30,11 +30,8 @@ dumps
 
 .copilot
 session-state
-**/parity-*.md
-scripts/output
 
 *.log
-LLM_IMPLEMENTATION_PLAN.md
 SETUP_GRAPH.md
 README*.md
 *.csv

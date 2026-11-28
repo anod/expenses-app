@@ -3,11 +3,9 @@
 Single-instance personal deployment. One Docker container in an unprivileged
 Proxmox LXC, exposed only over the user's tailnet via `tailscale serve`.
 
-The image is the Rust API + Angular SPA built from `Dockerfile.rust`. The
-legacy Node image (`Dockerfile.app`) is kept only as a rollback target; see
-[§7.1](#71-rolling-back-to-the-legacy-node-image). The
-[Rust migration runbook](rust-migration.md) covers endpoint parity, isolated
-snapshot comparisons, and the same-database rollback rehearsal.
+The image is the Rust API + Angular SPA built from `Dockerfile`. The
+pre-cutover Node image is kept only as a rollback target; see
+[§7.1](#71-rolling-back-to-the-legacy-node-image).
 
 ## Topology
 
@@ -219,26 +217,19 @@ cd /opt/expenses && ./scripts/update.sh
 The `/data` volume persists across updates; the migrations runner
 reapplies any new schema files on boot.
 
-**Upgrading an install that still runs the Node image.** `update.sh` does not
-refresh `compose.deploy.yml`, and the old copy has a `node`-based healthcheck
-that the Rust image cannot run. Before the first Rust update, take a backup
-(`docker exec expenses node /app/apps/api/dist/scripts/backup-db.js`), fetch
-the current `compose.deploy.yml` from `main`, and replace the backup cron line
-with the one in `scripts/bootstrap-lxc.sh` (re-running the bootstrap script
-does this). The Rust API opens the same `/data/expenses.db` and schema.
-
 ### 7.1 Rolling back to the legacy Node image
 
-Before switching, record the running image digest
-(`docker inspect expenses --format '{{.Image}}'`) and tag it locally, for
-example `docker tag <digest> expenses-app:node-rollback`. Every published
-build is also on GHCR as `ghcr.io/anod/expenses-app:sha-<commit>`.
+The last Node image is kept on the LXC as
+`expenses-app:node-rollback-f9b2a05`. Its source (`apps/api`) was removed from
+the tree after the cutover and is in git history up to commit `d378ee1`.
 
-To roll back: take a backup with `expenses-api backup-db`, then
-`EXPENSES_IMAGE=expenses-app:node-rollback docker compose -f compose.deploy.yml up -d`.
-Node opens the database the Rust API wrote; the rollback rehearsal in
-[rust-migration.md](rust-migration.md) checks exactly that. Point the backup
-cron back at `node /app/apps/api/dist/scripts/backup-db.js` while Node runs.
+To roll back: take a backup with `docker exec expenses expenses-api backup-db`,
+then
+`EXPENSES_IMAGE=expenses-app:node-rollback-f9b2a05 docker compose -f compose.deploy.yml up -d`.
+Node opens the database the Rust API wrote (same schema, checked in both
+directions before the cutover) as long as no migration newer than
+`d378ee1` has been added. Point the backup cron at
+`node /app/apps/api/dist/scripts/backup-db.js` while Node runs.
 Restoring an older backup is a separate decision that loses later writes.
 
 ## 8. Demo mode
@@ -262,25 +253,17 @@ or to take screenshots. Excel sync is disabled while demo mode is on.
 | Sign-in loop | Azure redirect URI mismatch | Add the tailnet URL in Azure |
 | Healthcheck reports unhealthy | App took >start_period to boot | Raise `start_period` in compose |
 
-## Files added in Phase 3
+## Deployment files
 
-Since the Rust cutover, CI builds the image from `Dockerfile.rust`, and the
-backup cron runs `expenses-api backup-db`. The list below records the original
-Phase-3 Node deployment files.
-
-- `Dockerfile.app` — multi-stage build (build → prune → runtime).
-- `Dockerfile.graph-tester` — renamed Phase-0 file (graph connection test).
+- `Dockerfile` — multi-stage build (Angular SPA, Rust API, slim runtime).
 - `compose.deploy.yml` — production compose (image from GHCR, healthcheck,
   log rotation).
 - `compose.build.yml` — overlay re-enabling a local build.
 - `.env.prod.example` — documented production env template.
-- `.github/workflows/build-image.yml` — CI that builds and publishes
-  `ghcr.io/anod/expenses-app` on every push to `main` and on `v*.*.*`
-  tags.
+- `.github/workflows/build-image.yml` — CI: tests and an image smoke test on
+  every pull request; also publishes `ghcr.io/anod/expenses-app` on every push
+  to `main` and on `v*.*.*` tags.
 - `scripts/bootstrap-lxc.sh` — one-shot idempotent LXC setup (Tailscale,
   app dir, pull, run, serve, cron).
 - `scripts/update.sh` — pull + restart for routine updates.
-- `apps/api/src/scripts/backup-db.ts` — online SQLite backup script.
-- `apps/api/src/server.ts` — added `SERVE_SPA` static middleware +
-  `REQUIRE_AUTH` flag.
-- `apps/api/src/config.ts` — `SERVE_SPA`, `SPA_DIR`, `REQUIRE_AUTH` env keys.
+- `api/src/backup_db.rs` — online SQLite backup (`expenses-api backup-db`).

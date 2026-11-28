@@ -203,5 +203,5 @@ if [[ -n "$USER_OID" ]]; then
 fi
 
 echo
-echo "Next:  docker compose run --rm graph-tester  # to populate dumps"
+echo "Next:  npm run dump                            # to populate dumps"
 echo "       npm run dev                           # to start the web app at ${SPA_REDIRECT_URIS[0]}"

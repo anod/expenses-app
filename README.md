@@ -1,33 +1,31 @@
 # Expenses
 
-A small webapp around an existing OneDrive Excel workbook. Reads the workbook
-through Microsoft Graph, renders it as a table in the browser, and (in later
-phases) caches and edits it.
+A small web app around an existing OneDrive Excel workbook. Reads the workbook
+through Microsoft Graph, keeps the forecast state in SQLite, and edits it from
+an Angular PWA.
 
 ## Stack
 
-- **packages/shared** — TypeScript contracts + workbook parser (vitest).
-- **apps/api-rust** + **crates/expenses-core** — Rust (axum + SQLite) API and
-  calculation engine. This is the production API shipped in the Docker image.
-- **apps/api** — legacy Express + Pino API. Kept as the local dev server, the
-  parity baseline the Rust API is tested against, and the rollback image.
-- **apps/web** — Angular 21 standalone PWA (signals, OnPush, `@switch`/`@for`).
+- **api** + **core** — Rust (axum + SQLite) API and calculation engine,
+  shipped with the SPA in one Docker image.
+- **web** — Angular 21 standalone PWA (signals, OnPush, `@switch`/`@for`).
+- **shared** — TypeScript contracts plus the forecast and ESOP helpers the web
+  app runs in the browser (vitest).
+- **migrations** — SQLite schema (`NNN-*.sql`), embedded into the API binary.
 - **scripts/test-graph-connection.mjs** — MSAL device-code flow that dumps
-  the workbook used range to `dumps/dump-<timestamp>.json`. Phase-0 tooling.
+  the workbook used range to `dumps/dump-<timestamp>.json`.
 
 ## Layout
 
 ```
 .
-├── apps/
-│   ├── api-rust/ Rust API (production)
-│   ├── api/      Legacy Express API (dev server + parity baseline)
-│   └── web/      Angular table view
-├── crates/
-│   └── expenses-core/  Rust forecast + workbook/ESOP parsing engine
-├── packages/
-│   └── shared/   Types + parser shared by api and web
-├── scripts/      Standalone Graph tooling (auth + dump)
+├── api/          Rust HTTP API (axum, SQLite, Graph client)
+├── core/         Rust forecast + workbook/ESOP parsing engine
+├── web/          Angular SPA
+├── shared/       TypeScript types + browser-side helpers used by web
+├── migrations/   SQLite schema, embedded by api/build.rs
+├── scripts/      Graph tooling (app registration, auth + dump), deploy helpers
+├── docs/         Deployment guide, chart reference
 ├── dumps/        Workbook dumps (gitignored)
 ├── .env          Real config (gitignored)
 └── .env.example  Documented config template
@@ -40,9 +38,10 @@ phases) caches and edits it.
    Manual portal steps are in [`SETUP_GRAPH.md`](SETUP_GRAPH.md).
 2. `cp .env.example .env` and fill in `MICROSOFT_CLIENT_ID` and
    `ONEDRIVE_WORKBOOK_URL`.
-3. `npm install` at the repo root (npm workspaces will install all packages).
+3. `npm install` at the repo root (npm workspaces install `shared` and `web`).
+4. Install a stable Rust toolchain (`rustup`) for the API.
 
-## Dump the workbook (Phase 0)
+## Dump the workbook
 
 ```bash
 npm run dump
@@ -54,26 +53,15 @@ so subsequent runs are non-interactive.
 
 The dump lands in `dumps/dump-<ISO-timestamp>.json`.
 
-A Dockerized variant is available too:
-
-```bash
-docker compose run --rm graph-tester                     # connection test
-docker compose run --rm graph-tester node scripts/test-graph-connection.mjs --dump
-```
-
-## Run the app (Phase 1 / Phase 4)
+## Run the app
 
 ```bash
 npm run dev
 ```
 
-This spawns the API (`:4000`) and Angular dev server (`:4200`) concurrently.
-Open <http://localhost:4200>.
-
-`npm run dev` uses the legacy Node API, which matches the Rust API on every
-parity gate. To run the production Rust API instead (needs a Rust toolchain),
-start `cargo run -p expenses-api` and `npm run dev -w @expenses/web`; it reads
-the same `.env`.
+This runs the Rust API (`cargo run -p expenses-api`, `:4000`) and the Angular
+dev server (`:4200`) concurrently. Open <http://localhost:4200>. The API reads
+`.env` from the repository root.
 
 The API can run in either of two modes, controlled by `EXPENSES_SOURCE` in
 your `.env`:
@@ -201,30 +189,17 @@ and never affect the real DB or Excel workbook.
 
 | Command | Effect |
 | --- | --- |
-| `npm test` | Run all workspace tests (shared parser + API graph layer) |
-| `cargo test --locked --workspace` | Rust API + core tests (needs a Rust toolchain) |
-| `npm run build` | Build all workspaces |
+| `npm test` | Run the `shared` and `web` vitest suites (build `shared` first) |
+| `cargo test --locked --workspace` | Rust API + core tests |
+| `npm run build` | Build `shared` and `web` |
 | `npm run test:connection` | Smoke-test the Microsoft Graph connection (no dump) |
 | `docker exec expenses expenses-api backup-db` | Online SQLite backup in production (used by deploy cron) |
 
 ## Deployment
 
 Production deployment is covered in [`docs/deploy.md`](docs/deploy.md):
-Docker image (Rust API + SPA, `Dockerfile.rust`), Proxmox LXC bootstrap,
-Tailscale-served TLS, backups, and rollback to the legacy Node image.
-
-[`docs/rust-migration.md`](docs/rust-migration.md) covers the endpoint
-inventory, the Node-vs-Rust differential suite (`npm run parity:e2e`), the
-isolated side deployment, and the rollback procedure. Any API change must land
-in `apps/api-rust`; keep `apps/api` in step while it is the parity baseline.
-
-## Roadmap
-
-The full plan with all 8 phases is in
-[`LLM_IMPLEMENTATION_PLAN.md`](LLM_IMPLEMENTATION_PLAN.md). Phases 1 and 4
-(read-only table fed by either a dump or a live Graph fetch with browser
-sign-in) are complete; subsequent phases add a SQLite snapshot cache,
-write-through editing, and offline support.
+Docker image (Rust API + SPA, `Dockerfile`), Proxmox LXC bootstrap,
+Tailscale-served TLS, backups, and rollback.
 
 ## Privacy
 

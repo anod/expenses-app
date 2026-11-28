@@ -5,19 +5,15 @@
   "license": "MIT",
   "type": "module",
   "workspaces": [
-    "packages/*",
-    "apps/*"
+    "shared",
+    "web"
   ],
   "scripts": {
     "test:connection": "node scripts/test-graph-connection.mjs",
     "dump": "node scripts/test-graph-connection.mjs --dump",
     "build": "npm run build --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "parity:inventory": "node scripts/api-parity.mjs inventory",
-    "parity:test": "node --test scripts/parity/parity.test.mjs",
-    "parity:e2e": "node scripts/api-parity.mjs test",
-    "parity:bench": "node scripts/api-parity.mjs benchmark",
-    "dev": "concurrently -n api,web -c blue,green \"npm run dev -w @expenses/api\" \"npm run dev -w @expenses/web\""
+    "dev": "concurrently -n api,web -c blue,green \"cargo run -p expenses-api\" \"npm run dev -w @expenses/web\""
   },
   "dependencies": {
     "@azure/msal-node": "^2.16.2",

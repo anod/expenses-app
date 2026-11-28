@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["apps/api-rust", "crates/*"]
+members = ["api", "core"]
 
 [profile.release]
 strip = true

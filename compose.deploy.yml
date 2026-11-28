@@ -12,7 +12,7 @@
 # Tailscale's `tailscale serve` (or a local reverse proxy) handles TLS and
 # tailnet exposure on top.
 #
-# The image is the Rust API + SPA (Dockerfile.rust). The healthcheck comes from
+# The image is the Rust API + SPA (Dockerfile). The healthcheck comes from
 # the image itself, so rolling back to a pinned legacy Node image
 # (EXPENSES_IMAGE=...) works with this same file.
 services:

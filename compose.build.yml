@@ -7,5 +7,4 @@ services:
   expenses:
     build:
       context: .
-      dockerfile: Dockerfile.rust
     image: expenses-app:local

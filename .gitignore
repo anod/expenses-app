@@ -31,7 +31,6 @@ out/
 
 # Angular
 .angular/
-apps/web/.angular/
 
 # Test / coverage
 coverage/
@@ -57,4 +56,3 @@ Thumbs.db
 # Misc
 .cache/
 tmp/
-scripts/output/
