@@ -357,6 +357,12 @@ async fn route(state: &Arc<AppState>, req: &Req, mount: Option<&str>, body: JsVa
     match route_in_router(forecast::routes::ROUTES, method, mount_path) {
         RouterOutcome::Matched { handler, params } => {
             let demo = state.demo.clone();
+            if handler == forecast::Route::GetForecast {
+                return match run_blocking(move || get_forecast(&demo)).await {
+                    Ok(out) => out,
+                    Err(err) => error_out(&err),
+                };
+            }
             return json_result(
                 run_blocking(move || {
                     let repo = demo.repo();
@@ -534,6 +540,21 @@ fn api_config(state: &AppState) -> Out {
         json!({"source": "dump", "auth": null, "demo": false})
     };
     Out::json(200, &value)
+}
+
+/// `GET /api/forecast`: the engine result goes straight to JSON text (no `Value` tree). Reading
+/// the state is the only part under the repository lock; serializing and hashing the large
+/// body happen after it is released.
+fn get_forecast(demo: &DemoController) -> ApiResult<Out> {
+    let result = {
+        let repo = demo.repo();
+        let guard = lock(&repo);
+        forecast::compute::compute_forecast_result(&guard)?
+    };
+    Ok(Out::json_bytes(
+        200,
+        forecast::compute::serialize_forecast(&result)?,
+    ))
 }
 
 fn json_result(result: ApiResult<Value>) -> Out {
@@ -753,6 +774,54 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), 200);
         assert!(header(&res, "content-length").is_some());
+    }
+
+    #[tokio::test]
+    async fn the_forecast_body_is_the_mutation_echo_byte_for_byte() {
+        let server = TestServer::start(&[]).await;
+        let mut echo = String::new();
+        for (path, body) in [
+            (
+                "/api/pots",
+                json!({"name": "Rainy", "balance": 1000.5, "asOf": "2026-11-27"}),
+            ),
+            (
+                "/api/ledger",
+                json!({
+                    "id": "l1", "date": "2026-12-05", "description": "rent",
+                    "amount": -2345.67, "channel": "bank", "status": "pending"
+                }),
+            ),
+        ] {
+            let res = server
+                .client
+                .post(server.url(path))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200, "{path}");
+            echo = res.text().await.unwrap();
+        }
+
+        let res = server.get("/api/forecast").await;
+        assert_eq!(res.status(), 200);
+        assert_eq!(
+            header(&res, "content-type"),
+            Some("application/json; charset=utf-8")
+        );
+        let etag = header(&res, "etag").map(str::to_string);
+        let text = res.text().await.unwrap();
+        assert!(text.len() > 2_000, "{} bytes", text.len());
+        assert_eq!(
+            etag.as_deref(),
+            Some(crate::http::weak_etag(text.as_bytes()).as_str())
+        );
+        // `{"entity":…,"forecast":<the forecast>}` is built from the value tree of the same state.
+        assert!(
+            echo.ends_with(&format!(r#","forecast":{text}}}"#)),
+            "the GET body is not the echoed forecast"
+        );
     }
 
     #[tokio::test]

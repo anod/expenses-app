@@ -2,9 +2,13 @@
 //! pin the response contracts captured from a real Node server (validation issue wire texts,
 //! echo key order, status codes, handling of well-formed but impossible calendar dates).
 
+use super::compute::{
+    compute_forecast, compute_forecast_result, forecast_input, serialize_forecast,
+};
 use super::{handle, Route, ROUTES};
 use crate::clock::{fixed_clock, Clock};
 use crate::db::{open_memory, StateRepo};
+use crate::error::ApiError;
 use crate::http::express::{route_in_router, RouterOutcome};
 use crate::jsfmt;
 use crate::jsparse;
@@ -1607,4 +1611,180 @@ fn the_router_rejects_what_express_rejects() {
         RouterOutcome::LayerError(error) => assert_eq!(error.status_and_body().0, 400),
         _ => panic!("expected a layer error"),
     }
+}
+
+// ---- the typed GET /api/forecast body ----
+
+/// A state that touches every part of the result: cards of both billing styles, pots, every
+/// cadence kind, skips, a materialised override, persisted entries and a spending budget, with
+/// amounts whose floats are not round.
+fn seed_mixed_state(repo: &StateRepo) {
+    set_account(repo, 12345.67);
+    let visa = id_of(&ok(
+        repo,
+        Route::PostCard,
+        &[],
+        &format!(
+            r#"{{"name":"Visa","currentDebit":1234.56,"asOf":"{TODAY}","billingDayOfMonth":2}}"#
+        ),
+    ));
+    let amex = id_of(&ok(
+        repo,
+        Route::PostCard,
+        &[],
+        &format!(r#"{{"name":"Amex","currentDebit":0.1,"asOf":"{TODAY}","billingDayOfMonth":31}}"#),
+    ));
+    let rainy = post_pot(repo, "Rainy", 1000.5);
+    post_pot(repo, "Car", 333.33);
+
+    post_recurring(repo, "salary", "salary", 15000.5, "bank", MONTHLY_5, TODAY);
+    post_recurring(
+        repo,
+        "therapy",
+        "therapy",
+        -205.25,
+        "bank",
+        WEEKLY_FRIDAY,
+        TODAY,
+    );
+    post_recurring(
+        repo,
+        "super",
+        "super",
+        -3100.0,
+        "bank",
+        MONTHLY_PREDICTION,
+        "2026-06-01",
+    );
+    repo.add_skip("super", "2026-06-10").unwrap();
+    post_recurring(
+        repo,
+        "netflix",
+        "netflix",
+        -49.9,
+        &format!("cc:{visa}"),
+        MONTHLY_15,
+        TODAY,
+    );
+    post_recurring(
+        repo,
+        "gym",
+        "gym",
+        -99.99,
+        &format!("cc:{amex}"),
+        r#"{"kind":"monthly","day":31,"monthEndPolicy":"clamp"}"#,
+        TODAY,
+    );
+    post_recurring(
+        repo,
+        "save",
+        "save",
+        -1500.0,
+        &format!("savings:{rainy}"),
+        r#"{"kind":"monthly","day":10,"monthEndPolicy":"clamp"}"#,
+        TODAY,
+    );
+    ok(
+        repo,
+        Route::PostRecurring,
+        &[],
+        r#"{"id":"inst","description":"ארנונה","amount":-638.59,"channel":"bank","cadence":{"kind":"monthly","day":2,"monthEndPolicy":"clamp"},"startDate":"2026-06-02","endDate":"2027-05-02","fullPrice":-7663.1}"#,
+    );
+
+    for entry in [
+        ledger_entry("lunch", "lunch", -50.0, "bank", "2026-06-10", "pending"),
+        ledger_entry(
+            "fuel",
+            "fuel",
+            -312.34,
+            &format!("cc:{visa}"),
+            "2026-05-20",
+            "pending",
+        ),
+        ledger_entry("old", "old", -7.77, "bank", "2026-05-01", "cleared"),
+    ] {
+        repo.upsert_ledger(&entry).unwrap();
+    }
+    ok(
+        repo,
+        Route::ClearLedger,
+        &["virtual:salary:2026-06-05"],
+        "{}",
+    );
+    ok(
+        repo,
+        Route::PatchSettings,
+        &[],
+        &format!(
+            r#"{{"horizonMonths":12,"spendingBudget":{{"monthlyAllowance":3000.5,"remaining":1234.56,"asOf":"{TODAY}"}}}}"#
+        ),
+    );
+}
+
+fn assert_same_bytes(typed: &[u8], through_value: &[u8]) {
+    let at = typed
+        .iter()
+        .zip(through_value)
+        .position(|(left, right)| left != right)
+        .unwrap_or_else(|| typed.len().min(through_value.len()));
+    let around = |bytes: &[u8]| {
+        String::from_utf8_lossy(&bytes[at.saturating_sub(40)..bytes.len().min(at + 40)])
+            .into_owned()
+    };
+    assert!(
+        typed == through_value,
+        "the bodies differ at byte {at} (lengths {} and {}): {:?} vs {:?}",
+        typed.len(),
+        through_value.len(),
+        around(typed),
+        around(through_value)
+    );
+}
+
+#[test]
+fn the_typed_forecast_body_is_byte_for_byte_the_value_body() {
+    let empty = repo();
+    let mixed = repo();
+    seed_mixed_state(&mixed);
+
+    for (name, repo, minimum) in [("empty", &empty, 1_000), ("mixed", &mixed, 50_000)] {
+        let through_value = jsfmt::to_vec(&compute_forecast(repo).unwrap()).unwrap();
+        let typed = serialize_forecast(&compute_forecast_result(repo).unwrap()).unwrap();
+        assert!(typed.len() > minimum, "{name}: {} bytes", typed.len());
+        assert_same_bytes(&typed, &through_value);
+
+        // The second call starts from a buffer sized by the first; the text does not change.
+        let again = serialize_forecast(&compute_forecast_result(repo).unwrap()).unwrap();
+        assert_same_bytes(&again, &through_value);
+    }
+
+    let body = jsfmt::to_vec(&compute_forecast(&mixed).unwrap()).unwrap();
+    let forecast: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(forecast["spendingBudget"]["monthlyAllowance"], 3000.5);
+    assert_eq!(forecast["cards"].as_array().unwrap().len(), 2);
+    assert_eq!(forecast["pots"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn the_typed_bridge_fails_with_the_text_of_the_value_bridge() {
+    let repo = repo();
+    set_account(&repo, 100.0);
+    repo.upsert_ledger(&ledger_entry(
+        "ghost",
+        "ghost",
+        -1.0,
+        "cc:missing",
+        "2026-05-02",
+        "pending",
+    ))
+    .unwrap();
+    let original = expenses_core::forecast_json(forecast_input(&repo).unwrap())
+        .expect_err("an unknown card cannot be forecast")
+        .0;
+    let typed = compute_forecast_result(&repo).expect_err("an unknown card cannot be forecast");
+    assert_eq!(
+        typed.status_and_body(),
+        ApiError::Internal(original).status_and_body()
+    );
+    assert_eq!(typed.status_and_body().0, 500);
 }

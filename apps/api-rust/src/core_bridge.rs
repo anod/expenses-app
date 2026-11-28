@@ -4,13 +4,18 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+pub use expenses_core::ForecastResult;
+
 fn core_message(err: expenses_core::CoreError) -> String {
     err.0
 }
 
-/// `computeForecast`: the full forecast response for one state snapshot.
-pub fn forecast(input: Value) -> Result<Value, String> {
-    expenses_core::forecast_json(input).map_err(core_message)
+/// `computeForecast`: the forecast of one state snapshot given as the engine's JSON input. The
+/// failures are the ones `expenses_core::forecast_json` reports, with the same texts.
+pub fn forecast(input: Value) -> Result<ForecastResult, String> {
+    let input: expenses_core::ForecastInput =
+        serde_json::from_value(input).map_err(|err| err.to_string())?;
+    expenses_core::forecast(&input).map_err(core_message)
 }
 
 /// `todayInZone`: the calendar date in `timezone`, as `YYYY-MM-DD`.
@@ -278,6 +283,42 @@ mod tests {
     #[test]
     fn monthly_prediction_date_is_the_tenth() {
         assert_eq!(monthly_prediction_date("2026-03-05").unwrap(), "2026-03-10");
+    }
+
+    #[test]
+    fn the_typed_forecast_fails_with_the_text_of_the_value_forecast() {
+        let valid = json!({
+            "templates": [], "persisted": [],
+            "account": {"bankBalance": 10, "asOf": "2026-05-01"},
+            "cards": [], "pots": [],
+            "settings": {
+                "threshold": 0, "timezone": "UTC", "horizonMonths": 3,
+                "currency": "ILS", "spendingBudget": null
+            },
+            "today": "2026-05-01"
+        });
+        let with = |key: &str, value: Value| {
+            let mut input = valid.clone();
+            input[key] = value;
+            input
+        };
+        assert!(forecast(valid.clone()).is_ok());
+        for input in [
+            with("templates", json!(5)),
+            with("account", json!({"bankBalance": "x"})),
+            with("cards", json!([{"id": 1}])),
+            with("today", json!(null)),
+            with("settings", json!({"horizonMonths": -1})),
+            json!({"templates": []}),
+            json!(null),
+        ] {
+            let typed = forecast(input.clone()).map(|_| ());
+            let value = expenses_core::forecast_json(input.clone())
+                .map(|_| ())
+                .map_err(core_message);
+            assert!(typed.is_err(), "{input}");
+            assert_eq!(typed, value, "{input}");
+        }
     }
 
     const STAMP: &str = "2026-05-01T12:00:00.000Z";
