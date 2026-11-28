@@ -262,14 +262,26 @@ fn safe_json(text: &str) -> Value {
 }
 
 /// JSON numbers that are whole behave as integers in JavaScript; keep them integral for the
-/// typed parsers of the core crate (`5.0` must still be a valid row count).
+/// typed parsers of the core crate (`5.0` must still be a valid row count). In the other
+/// direction an integer beyond 2^53 is only the nearest double in JavaScript (`parse` rounds
+/// `9007199254740993` to `9007199254740992`), so it becomes one here too.
 pub(crate) fn normalize_integral_numbers(value: &mut Value) {
     match value {
         Value::Number(number) => {
+            let Some(float) = number.as_f64() else {
+                return;
+            };
             if number.is_f64() {
-                if let Some(float) = number.as_f64() {
-                    if float.is_finite() && float.fract() == 0.0 && float.abs() < 9.0e15 {
-                        *number = Number::from(float as i64);
+                if float.is_finite() && float.fract() == 0.0 && float.abs() < 9.0e15 {
+                    *number = Number::from(float as i64);
+                }
+            } else {
+                const EXACT: u64 = 1 << 53;
+                let beyond = number.as_u64().is_some_and(|n| n > EXACT)
+                    || number.as_i64().is_some_and(|n| n.unsigned_abs() > EXACT);
+                if beyond {
+                    if let Some(rounded) = Number::from_f64(float) {
+                        *number = rounded;
                     }
                 }
             }
@@ -343,6 +355,37 @@ mod tests {
             ApiError::Graph(graph) => graph,
             other => panic!("expected a Graph error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn numbers_are_normalised_the_way_javascript_sees_them() {
+        let mut value: Value = serde_json::from_str(
+            "[5.0, 5e0, -0.0, 4.5, 1e21, 9007199254740992, 9007199254740993, -9007199254740993, \
+             18446744073709551615, 9223372036854775807]",
+        )
+        .unwrap();
+        normalize_integral_numbers(&mut value);
+        let wire: Vec<String> = value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(crate::jsfmt::to_string)
+            .collect();
+        assert_eq!(
+            wire,
+            [
+                "5",
+                "5",
+                "0",
+                "4.5",
+                "1e+21",
+                "9007199254740992",
+                "9007199254740992",
+                "-9007199254740992",
+                "18446744073709552000",
+                "9223372036854776000"
+            ]
+        );
     }
 
     #[tokio::test]

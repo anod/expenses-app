@@ -73,9 +73,149 @@ pub fn parse_esop_workbook(used_range: Value) -> Result<Value, String> {
     expenses_core::parse_esop_workbook_json(used_range).map_err(core_message)
 }
 
+pub(crate) const DESTRUCTURE_NULL: &str =
+    "Cannot destructure property 'workbook' of 'dump' as it is null.";
+pub(crate) const USED_RANGE_UNDEFINED: &str =
+    "Cannot read properties of undefined (reading 'values')";
+pub(crate) const USED_RANGE_NULL: &str = "Cannot read properties of null (reading 'values')";
+pub(crate) const WORKBOOK_UNDEFINED: &str = "Cannot read properties of undefined (reading 'name')";
+pub(crate) const WORKBOOK_NULL: &str = "Cannot read properties of null (reading 'name')";
+
+/// The TypeErrors `parseWorkbookDump` raises when a section it reads from is missing or `null`:
+/// `usedRange` is read first (`usedRange.values`), `workbook` after it (`workbook.name`). The
+/// texts are those of V8. A dump that is no object (a number, a string, an array) destructures
+/// to two `undefined`s.
+fn check_dump_shape(dump: &Value) -> Result<(), String> {
+    let (workbook, used_range) = match dump {
+        Value::Null => return Err(DESTRUCTURE_NULL.to_string()),
+        Value::Object(map) => (map.get("workbook"), map.get("usedRange")),
+        _ => (None, None),
+    };
+    match used_range {
+        None => return Err(USED_RANGE_UNDEFINED.to_string()),
+        Some(Value::Null) => return Err(USED_RANGE_NULL.to_string()),
+        Some(_) => {}
+    }
+    match workbook {
+        None => Err(WORKBOOK_UNDEFINED.to_string()),
+        Some(Value::Null) => Err(WORKBOOK_NULL.to_string()),
+        Some(_) => Ok(()),
+    }
+}
+
 /// `parseUsedRange(dump, { fetchedAt })`.
-pub fn parse_used_range(dump: Value, fetched_at: Option<&str>) -> Result<Value, String> {
-    expenses_core::parse_used_range_json(dump, fetched_at).map_err(core_message)
+///
+/// The TypeScript parser copies six fields into the snapshot's `workbook` without looking at
+/// them (`name`, `worksheet`, `lastModifiedDateTime`, and the used range's `address`, `rowCount`,
+/// `columnCount`). A hand-made or damaged dump can hold anything there, or nothing: the value is
+/// echoed as found and `JSON.stringify` leaves `undefined` out. Core's typed parser rejects such
+/// a dump, so these fields are set aside (placeholders keep the parse going) and put back.
+pub fn parse_used_range(mut dump: Value, fetched_at: Option<&str>) -> Result<Value, String> {
+    check_dump_shape(&dump)?;
+    let echoed = detach_echoed_meta(&mut dump);
+    let mut snapshot =
+        expenses_core::parse_used_range_json(dump, fetched_at).map_err(core_message)?;
+    if let Some(meta) = snapshot.get_mut("workbook").and_then(Value::as_object_mut) {
+        for (key, value) in echoed {
+            match value {
+                Some(value) => {
+                    meta.insert(key.to_string(), value);
+                }
+                None => {
+                    meta.shift_remove(key);
+                }
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
+#[derive(Clone, Copy)]
+enum Echo {
+    Text,
+    Count,
+    /// `workbook.lastModifiedDateTime ?? null`: a missing value becomes `null`.
+    TextOrNull,
+}
+
+impl Echo {
+    /// Whether core's typed parser takes the value as it is.
+    fn accepted(self, value: Option<&Value>) -> bool {
+        match (self, value) {
+            (Echo::TextOrNull, None) => true,
+            (_, None) => false,
+            (Echo::Text, Some(value)) => value.is_string(),
+            (Echo::Count, Some(value)) => value.as_u64().is_some(),
+            (Echo::TextOrNull, Some(value)) => value.is_string() || value.is_null(),
+        }
+    }
+
+    fn placeholder(self) -> Value {
+        match self {
+            Echo::Text => Value::String(String::new()),
+            Echo::Count => Value::from(0),
+            Echo::TextOrNull => Value::Null,
+        }
+    }
+
+    /// What the snapshot shows when the dump has no such value: `None` is `undefined`.
+    fn absent(self) -> Option<Value> {
+        matches!(self, Echo::TextOrNull).then_some(Value::Null)
+    }
+}
+
+/// `(section of the dump, key there, key in the snapshot's workbook, kind)`.
+const ECHOES: [(&str, &str, &str, Echo); 6] = [
+    ("workbook", "name", "name", Echo::Text),
+    ("workbook", "worksheet", "worksheet", Echo::Text),
+    (
+        "workbook",
+        "lastModifiedDateTime",
+        "lastModifiedDateTime",
+        Echo::TextOrNull,
+    ),
+    ("usedRange", "address", "range", Echo::Text),
+    ("usedRange", "rowCount", "rowCount", Echo::Count),
+    ("usedRange", "columnCount", "columnCount", Echo::Count),
+];
+
+/// Replaces every echoed field core cannot take by a placeholder; returns what the snapshot must
+/// show instead, keyed by the snapshot's own field name.
+fn detach_echoed_meta(dump: &mut Value) -> Vec<(&'static str, Option<Value>)> {
+    let mut echoed = Vec::new();
+    let Some(root) = dump.as_object_mut() else {
+        return echoed;
+    };
+    for section in ["workbook", "usedRange"] {
+        // `check_dump_shape` has seen to it that both sections exist and are no `null`.
+        let Some(slot) = root.get_mut(section) else {
+            continue;
+        };
+        let fields = ECHOES.iter().filter(|(owner, ..)| *owner == section);
+        let Some(object) = slot.as_object_mut() else {
+            // `"x".name`, `(5).address`, `[].values` and the like are all `undefined`: the
+            // snapshot is the empty one (`usedRange.values` is no array) without those fields.
+            let mut stand_in = serde_json::Map::new();
+            for (_, key, meta, echo) in fields {
+                stand_in.insert((*key).to_string(), echo.placeholder());
+                echoed.push((*meta, echo.absent()));
+            }
+            if section == "usedRange" {
+                stand_in.insert("values".to_string(), Value::Array(Vec::new()));
+            }
+            *slot = Value::Object(stand_in);
+            continue;
+        };
+        for (_, key, meta, echo) in fields {
+            let raw = object.get(*key).cloned();
+            if echo.accepted(raw.as_ref()) {
+                continue;
+            }
+            object.insert((*key).to_string(), echo.placeholder());
+            echoed.push((*meta, raw.or_else(|| echo.absent())));
+        }
+    }
+    echoed
 }
 
 /// V8 `Date.parse(text)`: epoch milliseconds, or `None` for NaN.
@@ -138,5 +278,122 @@ mod tests {
     #[test]
     fn monthly_prediction_date_is_the_tenth() {
         assert_eq!(monthly_prediction_date("2026-03-05").unwrap(), "2026-03-10");
+    }
+
+    const STAMP: &str = "2026-05-01T12:00:00.000Z";
+
+    fn meta_keys(snapshot: &Value) -> Vec<&str> {
+        snapshot["workbook"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn range(values: Value) -> Value {
+        json!({"address": "S!A1:D2", "rowCount": 2, "columnCount": 4, "values": values})
+    }
+
+    #[test]
+    fn well_formed_meta_passes_through_in_order() {
+        let dump = json!({
+            "workbook": {"name": "b.xlsx", "worksheet": "S", "lastModifiedDateTime": "2026-01-01T00:00:00Z"},
+            "usedRange": range(json!([["a", "b", "c", "Jan-26"], ["", 1, "x", 5]]))
+        });
+        let snapshot = parse_used_range(dump, Some(STAMP)).unwrap();
+        assert_eq!(
+            meta_keys(&snapshot),
+            [
+                "name",
+                "worksheet",
+                "range",
+                "rowCount",
+                "columnCount",
+                "lastModifiedDateTime",
+                "fetchedAt",
+                "currency"
+            ]
+        );
+        assert_eq!(snapshot["workbook"]["range"], "S!A1:D2");
+        assert_eq!(snapshot["workbook"]["rowCount"], 2);
+    }
+
+    #[test]
+    fn echoed_meta_is_kept_as_found_whatever_its_type() {
+        let dump = json!({
+            "workbook": {"name": null, "worksheet": 5, "lastModifiedDateTime": 12345},
+            "usedRange": {
+                "address": ["A1"], "rowCount": "4", "columnCount": 4.5,
+                "values": [["a", "b", "c", "Jan-26"]]
+            }
+        });
+        let snapshot = parse_used_range(dump, Some(STAMP)).unwrap();
+        let meta = &snapshot["workbook"];
+        assert_eq!(meta["name"], Value::Null);
+        assert_eq!(meta["worksheet"], 5);
+        assert_eq!(meta["range"], json!(["A1"]));
+        assert_eq!(meta["rowCount"], "4");
+        assert_eq!(meta["columnCount"], 4.5);
+        assert_eq!(meta["lastModifiedDateTime"], 12345);
+        assert_eq!(meta["fetchedAt"], STAMP);
+        assert_eq!(meta_keys(&snapshot).len(), 8);
+        assert_eq!(snapshot["months"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn missing_meta_is_left_out_like_undefined() {
+        let dump = json!({"workbook": {}, "usedRange": {"values": []}});
+        let snapshot = parse_used_range(dump, Some(STAMP)).unwrap();
+        assert_eq!(
+            meta_keys(&snapshot),
+            ["lastModifiedDateTime", "fetchedAt", "currency"]
+        );
+        assert_eq!(snapshot["workbook"]["lastModifiedDateTime"], Value::Null);
+        assert_eq!(snapshot["warnings"], json!(["usedRange.values is empty"]));
+    }
+
+    #[test]
+    fn sections_that_are_no_objects_read_as_undefined() {
+        for (workbook, used_range) in [
+            (json!("x"), json!("y")),
+            (json!(5), json!(7)),
+            (json!(true), json!(false)),
+            (json!([1]), json!([[1, 2]])),
+        ] {
+            let dump = json!({"workbook": workbook, "usedRange": used_range});
+            let snapshot = parse_used_range(dump, Some(STAMP)).unwrap();
+            assert_eq!(
+                meta_keys(&snapshot),
+                ["lastModifiedDateTime", "fetchedAt", "currency"]
+            );
+            assert_eq!(snapshot["warnings"], json!(["usedRange.values is empty"]));
+        }
+    }
+
+    #[test]
+    fn missing_or_null_sections_raise_the_type_errors_of_the_parser() {
+        let ok_range = range(json!([]));
+        for (dump, expected) in [
+            (json!(null), DESTRUCTURE_NULL),
+            (json!(42), USED_RANGE_UNDEFINED),
+            (json!("text"), USED_RANGE_UNDEFINED),
+            (json!([]), USED_RANGE_UNDEFINED),
+            (json!({}), USED_RANGE_UNDEFINED),
+            (json!({"workbook": {}}), USED_RANGE_UNDEFINED),
+            (json!({"workbook": {}, "usedRange": null}), USED_RANGE_NULL),
+            (
+                json!({"workbook": null, "usedRange": null}),
+                USED_RANGE_NULL,
+            ),
+            (json!({"usedRange": ok_range}), WORKBOOK_UNDEFINED),
+            (
+                json!({"workbook": null, "usedRange": ok_range}),
+                WORKBOOK_NULL,
+            ),
+        ] {
+            let err = parse_used_range(dump.clone(), Some(STAMP)).unwrap_err();
+            assert_eq!(err, expected, "{dump}");
+        }
     }
 }

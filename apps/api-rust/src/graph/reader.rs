@@ -353,7 +353,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unparsable_used_range_is_an_internal_error() {
+    async fn a_used_range_without_values_is_the_empty_snapshot() {
         let server = MockServer::start(|request| {
             if request.path().starts_with("/shares/") {
                 MockResponse::json(200, item())
@@ -363,9 +363,30 @@ mod tests {
         })
         .await;
         let (reader, _) = reader_for(&server, "Sheet1");
-        assert!(matches!(
-            reader.read_snapshot("t").await.unwrap_err(),
-            ApiError::Internal(_)
-        ));
+        let snapshot = reader.read_snapshot("t").await.unwrap();
+        let meta = snapshot["workbook"].as_object().unwrap();
+        assert_eq!(meta["range"], "Sheet1!A1");
+        assert!(!meta.contains_key("rowCount"));
+        assert!(!meta.contains_key("columnCount"));
+        assert_eq!(snapshot["warnings"], json!(["usedRange.values is empty"]));
+    }
+
+    #[tokio::test]
+    async fn a_null_used_range_is_an_internal_error() {
+        let server = MockServer::start(|request| {
+            if request.path().starts_with("/shares/") {
+                MockResponse::json(200, item())
+            } else {
+                MockResponse::json(200, Value::Null)
+            }
+        })
+        .await;
+        let (reader, _) = reader_for(&server, "Sheet1");
+        match reader.read_snapshot("t").await.unwrap_err() {
+            ApiError::Internal(message) => {
+                assert_eq!(message, "Cannot read properties of null (reading 'values')")
+            }
+            other => panic!("expected an internal error, got {other:?}"),
+        }
     }
 }

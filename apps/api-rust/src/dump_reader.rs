@@ -14,12 +14,6 @@ use crate::graph::client::normalize_integral_numbers;
 use crate::graph::reader::log_parser_warnings;
 use crate::jsparse;
 
-const DESTRUCTURE_NULL: &str = "Cannot destructure property 'workbook' of 'dump' as it is null.";
-const USED_RANGE_UNDEFINED: &str = "Cannot read properties of undefined (reading 'values')";
-const USED_RANGE_NULL: &str = "Cannot read properties of null (reading 'values')";
-const WORKBOOK_UNDEFINED: &str = "Cannot read properties of undefined (reading 'name')";
-const WORKBOOK_NULL: &str = "Cannot read properties of null (reading 'name')";
-
 pub struct DumpReader {
     /// Absolute, like `resolve(repoRoot, DUMPS_DIR)`; it is what the 503 message shows.
     dumps_dir: PathBuf,
@@ -62,7 +56,6 @@ impl DumpReader {
         // `readFile(path, 'utf8')` keeps a byte order mark, so `JSON.parse` rejects such a file.
         let text = String::from_utf8_lossy(&bytes);
         let raw = parse_dump_json(&text).map_err(ApiError::internal)?;
-        check_dump_shape(&raw).map_err(ApiError::internal)?;
         let fetched_at = iso_millis((self.clock)());
         let snapshot =
             core_bridge::parse_used_range(raw, Some(&fetched_at)).map_err(ApiError::internal)?;
@@ -84,26 +77,6 @@ fn parse_dump_json(text: &str) -> Result<Value, String> {
     let mut value = parsed.to_value();
     normalize_integral_numbers(&mut value);
     Ok(value)
-}
-
-/// The TypeErrors `parseWorkbookDump` raises for the malformed shapes a damaged dump file can
-/// plausibly have, worded like V8.
-fn check_dump_shape(dump: &Value) -> Result<(), String> {
-    let (workbook, used_range) = match dump {
-        Value::Null => return Err(DESTRUCTURE_NULL.to_string()),
-        Value::Object(map) => (map.get("workbook"), map.get("usedRange")),
-        _ => (None, None),
-    };
-    match used_range {
-        None => return Err(USED_RANGE_UNDEFINED.to_string()),
-        Some(Value::Null) => return Err(USED_RANGE_NULL.to_string()),
-        Some(_) => {}
-    }
-    match workbook {
-        None => Err(WORKBOOK_UNDEFINED.to_string()),
-        Some(Value::Null) => Err(WORKBOOK_NULL.to_string()),
-        Some(_) => Ok(()),
-    }
 }
 
 /// The text Node gives the errors `readFile` can raise.
@@ -128,6 +101,9 @@ fn fs_error_text(path: &Path, err: &std::io::Error) -> String {
 mod tests {
     use super::*;
     use crate::clock::fixed_clock;
+    use crate::core_bridge::{
+        DESTRUCTURE_NULL, USED_RANGE_NULL, USED_RANGE_UNDEFINED, WORKBOOK_NULL, WORKBOOK_UNDEFINED,
+    };
     use chrono::{TimeZone, Utc};
     use serde_json::json;
 
