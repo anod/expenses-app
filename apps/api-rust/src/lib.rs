@@ -7,16 +7,22 @@ pub mod demo;
 pub mod error;
 pub mod esop;
 pub mod forecast;
+pub mod graph;
 pub mod http;
 pub mod ids;
+pub mod jscollate;
 pub mod jsfmt;
 pub mod jsparse;
+pub mod jsuri;
 pub mod jsval;
 pub mod logging;
 pub mod model;
 pub mod paths;
 pub mod schemas;
 pub mod zod;
+
+#[cfg(test)]
+mod testkit;
 
 pub mod migrations_embedded {
     include!(concat!(env!("OUT_DIR"), "/migrations.rs"));

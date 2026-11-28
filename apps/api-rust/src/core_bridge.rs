@@ -42,6 +42,22 @@ pub fn occurrence_matches(template: &Value, date: &str) -> Result<bool, String> 
     }))
 }
 
+/// `generateVirtualOccurrences(templates, start, end)` as a JSON array of ledger entries.
+/// An `Err` is returned only where the TypeScript engine throws.
+pub fn generate_virtual_occurrences(
+    templates: Value,
+    start: &str,
+    end: &str,
+) -> Result<Value, String> {
+    expenses_core::generate_virtual_occurrences_json(templates, start, end).map_err(core_message)
+}
+
+/// `parseDescription(text)`: the `[source] label` convention of the workbook, as `(source, label)`.
+pub fn parse_description(text: &str) -> (String, String) {
+    let (source, label) = expenses_core::workbook::parse_description(text);
+    (source.to_string(), label.to_string())
+}
+
 /// `occurrenceKeyOf(recurringId, date)`.
 pub fn occurrence_key_of(recurring_id: &str, date: &str) -> String {
     format!("{recurring_id}@{date}")
