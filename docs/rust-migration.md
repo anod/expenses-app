@@ -244,8 +244,9 @@ and timezone data, not Node/npm/Cargo or build tools. It runs as UID/GID 1000,
 uses `/data`, and listens on 4000. Migration SQL is embedded by the Rust build;
 the runtime requires no migration files. Healthcheck is
 `expenses-api healthcheck`; online backup is `expenses-api backup-db`.
-`DB_PATH`, `BACKUP_DIR` and `BACKUP_RETENTION` have the same backup semantics
-as the existing Node helper. Standard server env names remain unchanged.
+`DB_PATH`, `BACKUP_DIR` and numeric `BACKUP_RETENTION` follow the existing
+Node helper. Rust rejects non-numeric retention before writing or pruning:
+Node would delete every backup. Standard server env names remain unchanged.
 
 Build on a machine with headroom (or use the CI-built artifact), not a
 storage-constrained production host:
@@ -260,14 +261,23 @@ bash scripts/rust-side.sh stop
 ```
 
 The helper uses only the standalone `compose.rust.yml` project. The service is
-`expenses-rust-side`, published at **127.0.0.1:4001**, with separate named volume
-`expenses-rust-side-data`. It has an internal/no-egress network, no production
+`expenses-rust-side`, with separate named volume `expenses-rust-side-data`.
+A non-root HAProxy TCP relay publishes **127.0.0.1:4001** and forwards only
+to that service. Docker does not publish ports on internal-only bridges;
+only the relay joins the ingress bridge. The API has an internal/no-egress network, no production
 env file, dump mode, and `EXPENSES_GRAPH_WRITES=false`; the Rust client itself
 must reject non-GET Graph operations. The root filesystem is read-only,
 capabilities are dropped, and `/data` and `/tmp` are writable. Node keeps its
 4000 production binding and volume. Seeding refuses an existing side DB and a
 running side container. Stop retains side state; no helper deletes volumes,
 switches a proxy, publishes an image or touches the production container.
+
+The side listener is **unauthenticated** and reachable by processes on the
+host. Use synthetic data there on a shared host. For private validation, run
+`snapshot` on the authorized host in a no-egress container with no published
+ports. Mount only the completed backup read-only, with a writable private
+parent directory (e.g. `/tmp/source.db` inside tmpfs) so SQLite can create
+WAL sidecars. Do not mount the production data directory into the test runner.
 
 ## Cutover checklist and rollback rehearsal
 

@@ -12,6 +12,7 @@ on:
       - "scripts/parity/**"
       - "scripts/api-parity.mjs"
       - "scripts/rust-side.sh"
+      - "scripts/rust-side.haproxy.cfg"
       - "Dockerfile.rust"
       - "compose.rust.yml"
       - ".dockerignore"
@@ -79,3 +80,10 @@ jobs:
           done
           docker exec expenses-rust-ci expenses-api healthcheck
           docker exec expenses-rust-ci sh -ec 'test "$(id -u)" = 1000; test -s "$SPA_DIR/index.html"; test -s /etc/ssl/certs/ca-certificates.crt'
+      - name: Reach the isolated side API through its loopback relay
+        env:
+          EXPENSES_RUST_IMAGE: expenses-api-rust:ci
+        run: |
+          trap 'docker compose -f compose.rust.yml down -v' EXIT
+          bash scripts/rust-side.sh start
+          bash scripts/rust-side.sh status

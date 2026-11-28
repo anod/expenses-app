@@ -10,14 +10,15 @@ case "${1:-}" in
     "${compose[@]}" build rust-side
     ;;
   start)
-    "${compose[@]}" up -d --no-build --wait rust-side
+    "${compose[@]}" up -d --no-build --wait
     ;;
   status)
     "${compose[@]}" ps
-    "${compose[@]}" exec -T rust-side /usr/local/bin/expenses-api healthcheck
+    "${compose[@]}" exec -T rust-side /usr/local/bin/expenses-api healthcheck </dev/null
+    curl --fail --silent --show-error --max-time 5 --output /dev/null http://127.0.0.1:4001/healthz
     ;;
   stop)
-    "${compose[@]}" stop rust-side
+    "${compose[@]}" stop
     ;;
   snapshot)
     # The source may be live/WAL-backed: create a completed online backup first.
