@@ -5,7 +5,7 @@
 //! diff results and thrown messages for many cases in one process.
 use expenses_core::{
     budget, calculate_esop_json, dates, esop, forecast_json, generate_virtual_occurrences,
-    generate_virtual_occurrences_json, monthly_prediction_date_str, occurrence_key_of,
+    generate_virtual_occurrences_json, js_date, monthly_prediction_date_str, occurrence_key_of,
     parse_esop_workbook_json, parse_used_range_json, payments, workbook, Cadence, CoreError,
     DailyProjection, IsoDate, RecurringTemplate,
 };
@@ -146,6 +146,7 @@ fn call(name: &str, a: &[Value]) -> Result<Value, CoreError> {
             generate_virtual_occurrences_json(arg(a, 0)?, &s(1)?, &s(2)?)
         }
         "monthlyPredictionDateStr" => out(monthly_prediction_date_str(&s(0)?)?),
+        "jsDateParse" => out(js_date::js_date_parse(&s(0)?)),
         _ => Err(CoreError(format!("unknown fixture call: {name}"))),
     }
 }

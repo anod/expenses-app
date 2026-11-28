@@ -1,10 +1,10 @@
-use super::{parse_date, EsopGrant, EsopMarketAssumptions, EsopUnlock, EsopWorkbookParseResult};
+use super::{EsopGrant, EsopMarketAssumptions, EsopUnlock, EsopWorkbookParseResult};
 use crate::{
     dates::{civil_from_days, js_number_to_string},
+    js_date::js_date_parse,
     js_round,
     workbook::{js_number, js_trim, RawCellValue as Cell, RawUsedRange, Rows},
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -66,21 +66,7 @@ fn updated_at(cell: Option<&Cell>) -> Option<String> {
         Cell::Number(n) => excel_serial_to_iso_date_time(*n),
         Cell::Text(s) => {
             let s = js_trim(s);
-            let valid = DateTime::parse_from_rfc3339(s).is_ok()
-                || DateTime::parse_from_rfc2822(s).is_ok()
-                || parse_date(s).is_some()
-                || [
-                    "%Y-%m-%dT%H:%M:%S%.f",
-                    "%Y-%m-%d %H:%M:%S%.f",
-                    "%Y-%m-%dT%H:%M",
-                    "%m/%d/%Y %H:%M:%S",
-                ]
-                .iter()
-                .any(|fmt| NaiveDateTime::parse_from_str(s, fmt).is_ok())
-                || ["%m/%d/%Y", "%Y/%m/%d", "%b %d, %Y"]
-                    .iter()
-                    .any(|fmt| NaiveDate::parse_from_str(s, fmt).is_ok());
-            valid.then(|| s.into())
+            (!s.is_empty() && js_date_parse(s).is_some()).then(|| s.into())
         }
         _ => None,
     }

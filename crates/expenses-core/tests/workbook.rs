@@ -93,6 +93,59 @@ fn esop_revalues_each_milestone_with_tax_rate_at_vesting_and_nullable_metadata()
     assert_eq!(vested["pastLockdownTotals"]["netNis"], 175.0);
 }
 
+fn esop_updated_at(cell: &str) -> (serde_json::Value, serde_json::Value) {
+    let sheet = json!({"address":"Options!A1:E6","rowCount":6,"columnCount":5,"values":[
+        ["Grant Price","Grant Date","Amount"],["1",45292,10],
+        ["$/NIS Rate","","",4,cell],["Price","","",20,cell],
+        ["Lock Down Period","","",10],["Income Tax","","",0.5]
+    ]});
+    let s = parse_esop_workbook_json(sheet).unwrap();
+    (
+        s["assumptions"]["usdNisRateUpdatedAt"].clone(),
+        s["assumptions"]["currentPriceUsdUpdatedAt"].clone(),
+    )
+}
+
+#[test]
+fn esop_updated_at_text_keeps_what_node_date_parse_accepts() {
+    for s in [
+        "March 7, 2026",
+        "Mar 7 2026",
+        "7 March 2026",
+        "03/07/2026",
+        "2026/03/07",
+        "2026-03-07",
+        "2026-03-07T10:00:00.000Z",
+        "Sat, 07 Mar 2026 10:00:00 GMT",
+        "3/7/2026 10:00:00 AM",
+        "07.03.2026",
+        "Saturday, March 7, 2026 10:00 PM",
+        "2026-02-30",
+    ] {
+        let padded = format!("  {s}\t");
+        assert_eq!(esop_updated_at(&padded), (json!(s), json!(s)), "{s:?}");
+    }
+}
+
+#[test]
+fn esop_updated_at_text_drops_what_node_date_parse_rejects() {
+    for s in [
+        "",
+        "   ",
+        "not a date",
+        "March 7th, 2026",
+        "7th March 2026",
+        "Mar 7, 2026 at 10:00",
+        "2026-13-45",
+        "2026-03-07T25:00",
+        "2026年3月7日",
+        "Mar 7 2026 13:00 PM",
+        "Mar 32 2026",
+    ] {
+        assert_eq!(esop_updated_at(s), (json!(null), json!(null)), "{s:?}");
+    }
+}
+
 #[test]
 fn missing_values_produces_the_empty_sheet_warnings() {
     let range = json!({"address":"Options!A1","rowCount":0,"columnCount":0});
