@@ -4,7 +4,7 @@
 //! `dateparser-inl.h`, `dateparser.cc`) and of `ParseDateTimeString`,
 //! `MakeDay`, `MakeTime`, `MakeDate` and `TimeClip` (`src/builtins/builtins-date.cc`,
 //! `src/date/date.cc`). V8 is Copyright the V8 project authors and licensed under
-//! BSD-3-Clause.
+//! BSD-3-Clause; see `LICENSE-V8` in the crate root.
 //!
 //! The parser takes the ES5 ISO 8601 form first. Anything left over is handed
 //! to V8's legacy parser, which is not standardized. Its quirks are kept on purpose:

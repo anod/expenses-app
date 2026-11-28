@@ -40,6 +40,7 @@ RUN apt-get update \
  && chown -R expenses:expenses /data /app
 WORKDIR /app
 COPY --from=api /app/target/release/expenses-api /usr/local/bin/expenses-api
+COPY LICENSE crates/expenses-core/LICENSE-V8 /usr/share/doc/expenses-api/
 COPY --from=web --chown=expenses:expenses /app/apps/web/dist/web/browser /app/apps/web/dist/web/browser
 ENV NODE_ENV=production \
     PORT=4000 \
