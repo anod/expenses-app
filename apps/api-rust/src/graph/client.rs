@@ -251,7 +251,7 @@ fn transport_error(err: reqwest::Error) -> ApiError {
 }
 
 /// `res.text()`: UTF-8 decoding with the BOM removed.
-fn decode_text(bytes: &[u8]) -> String {
+pub(crate) fn decode_text(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
     String::from_utf8_lossy(bytes).into_owned()
 }

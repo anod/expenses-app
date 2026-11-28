@@ -1,6 +1,7 @@
 //! ESOP endpoints: demo calculation, Graph workbook reader/writer and Yahoo market quotes.
 
 pub mod demo;
+pub mod market;
 
 use crate::clock::today_utc;
 use chrono::{DateTime, Utc};
