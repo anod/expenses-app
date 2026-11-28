@@ -292,8 +292,8 @@ pub fn parse_token_list(value: &str) -> Vec<String> {
     list
 }
 
-/// `encodeurl` 1.0.2: percent-encodes what `encodeURI` would, without double encoding
-/// well-formed `%XX` sequences.
+/// `encodeurl` 2.0.0 (the version express, finalhandler, send and serve-static install):
+/// percent-encodes what `encodeURI` would, without double encoding well-formed `%XX` sequences.
 pub fn encode_url(url: &str) -> String {
     let chars: Vec<char> = url.chars().collect();
     let mut out = String::with_capacity(url.len());
@@ -335,10 +335,10 @@ fn run_unit_len(chars: &[char], i: usize) -> Option<usize> {
     }
 }
 
-/// The characters `encodeurl` leaves alone: `[\x21\x25\x26-\x3B\x3D\x3F-\x5B\x5D\x5F\x61-\x7A\x7E]`.
+/// The characters `encodeurl` leaves alone: `[\x21\x23-\x3B\x3D\x3F-\x5F\x61-\x7A\x7C\x7E]`.
 fn is_plain_url_char(c: char) -> bool {
     matches!(c as u32,
-        0x21 | 0x25 | 0x26..=0x3B | 0x3D | 0x3F..=0x5B | 0x5D | 0x5F | 0x61..=0x7A | 0x7E)
+        0x21 | 0x23..=0x3B | 0x3D | 0x3F..=0x5F | 0x61..=0x7A | 0x7C | 0x7E)
 }
 
 fn encode_uri_run(run: &[char], out: &mut String) {
@@ -546,7 +546,8 @@ mod tests {
     fn encode_url_matches_encodeurl() {
         assert_eq!(encode_url("/api/nothing"), "/api/nothing");
         assert_eq!(encode_url("/a b"), "/a%20b");
-        assert_eq!(encode_url("/a|b\\c^d`e{f}g"), "/a%7Cb%5Cc%5Ed%60e%7Bf%7Dg");
+        assert_eq!(encode_url("/a|b\\c^d`e{f}g"), "/a|b\\c^d%60e%7Bf%7Dg");
+        assert_eq!(encode_url("/a \\b"), "/a%20\\b");
         assert_eq!(encode_url("/a<b>c\"d"), "/a%3Cb%3Ec%22d");
         assert_eq!(encode_url("/a#b$c"), "/a#b$c");
         assert_eq!(encode_url("/a%41b"), "/a%41b");
