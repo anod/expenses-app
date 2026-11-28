@@ -113,7 +113,7 @@ impl JsVal {
 }
 
 /// Canonical array index (`"0"`, `"17"`, up to 2^32 - 2), the keys JS orders before string keys.
-fn array_index(key: &str) -> Option<u32> {
+pub(crate) fn array_index(key: &str) -> Option<u32> {
     let bytes = key.as_bytes();
     if bytes.is_empty() || bytes.len() > 10 || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
