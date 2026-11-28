@@ -6,6 +6,7 @@ pub mod config;
 pub mod core_bridge;
 pub mod db;
 pub mod demo;
+pub mod dump_reader;
 pub mod error;
 pub mod esop;
 pub mod forecast;

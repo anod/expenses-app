@@ -263,7 +263,7 @@ fn safe_json(text: &str) -> Value {
 
 /// JSON numbers that are whole behave as integers in JavaScript; keep them integral for the
 /// typed parsers of the core crate (`5.0` must still be a valid row count).
-fn normalize_integral_numbers(value: &mut Value) {
+pub(crate) fn normalize_integral_numbers(value: &mut Value) {
     match value {
         Value::Number(number) => {
             if number.is_f64() {

@@ -22,13 +22,15 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
 use crate::auth::{self, AuthRejection, BearerGuard, RemoteJwks};
-use crate::clock::{system_clock, Clock};
+use crate::clock::{iso_millis, system_clock, Clock};
 use crate::config::Config;
 use crate::db::{self, StateRepo};
 use crate::demo;
 use crate::demo::controller::{default_flag_path, lock, DemoController, SharedRepo};
+use crate::dump_reader::DumpReader;
 use crate::error::{ApiError, ApiResult};
 use crate::forecast;
+use crate::graph::GraphServices;
 use crate::http::body::{drain, read_json_body};
 use crate::http::express::{api_mount, match_pattern, route_in_router, RouteDef, RouterOutcome};
 use crate::http::{apply_cors, apply_no_store, is_fresh, not_found_page, Out, Req};
@@ -49,6 +51,10 @@ pub struct AppState {
     pub demo: Arc<DemoController>,
     /// Present only when `REQUIRE_AUTH` is on in graph mode (`protectApi`).
     pub guard: Option<BearerGuard>,
+    /// The newest `dump-*.json` file; `GET /api/expenses` without a Graph token reads it.
+    pub dump_reader: DumpReader,
+    /// Present only in graph mode.
+    pub graph: Option<GraphServices>,
     pub started: Instant,
 }
 
@@ -95,6 +101,17 @@ pub fn build_state(
         _ => None,
     };
 
+    let graph = match &config.graph {
+        Some(graph_config) => Some(GraphServices::build(
+            &config,
+            graph_config,
+            repo.clone(),
+            clock.clone(),
+        )?),
+        None => None,
+    };
+    let dump_reader = DumpReader::new(paths::resolve(repo_root, &config.dumps_dir), clock.clone());
+
     Ok(AppState {
         config,
         repo_root: repo_root.to_path_buf(),
@@ -102,6 +119,8 @@ pub fn build_state(
         repo,
         demo,
         guard,
+        dump_reader,
+        graph,
         started: Instant::now(),
     })
 }
@@ -370,25 +389,91 @@ async fn route(state: &Arc<AppState>, req: &Req, mount: Option<&str>, body: JsVa
         RouterOutcome::NoMatch => {}
     }
 
+    let mut graph_token: Option<String> = None;
     if state.config.is_graph() && !demo_active && needs_graph_passthrough_token(mount_path) {
-        if let Err(err) = auth::require_graph_token(req.header("x-ms-graph-token").as_deref()) {
-            return error_out(&err);
+        match auth::require_graph_token(req.header("x-ms-graph-token").as_deref()) {
+            Ok(token) => graph_token = Some(token),
+            Err(err) => return error_out(&err),
         }
     }
 
-    let pending_app_route = get_like
-        && (match_pattern("/api/expenses", &req.path).is_some()
-            || match_pattern("/api/workbook/status", &req.path).is_some());
-    if pending_app_route
-        || matches!(
-            route_in_router(PENDING_ROUTES, method, mount_path),
-            RouterOutcome::Matched { .. }
-        )
-    {
+    if get_like {
+        if match_pattern("/api/expenses", &req.path).is_some() {
+            return expenses(state, graph_token.as_deref()).await;
+        }
+        if match_pattern("/api/workbook/status", &req.path).is_some() {
+            return workbook_status(state, graph_token.as_deref()).await;
+        }
+    }
+
+    if matches!(
+        route_in_router(PENDING_ROUTES, method, mount_path),
+        RouterOutcome::Matched { .. }
+    ) {
         return not_implemented(req);
     }
 
     unmatched(state, req)
+}
+
+/// `GET /api/expenses`: the parsed workbook, live from Graph when the caller passed a Graph token
+/// (the gate above only records one for the exact path `/api/expenses`, as in Node), otherwise
+/// from the newest dump file.
+async fn expenses(state: &Arc<AppState>, graph_token: Option<&str>) -> Out {
+    if state.demo.is_active() {
+        return Out::json(
+            409,
+            &json!({
+                "error": "DEMO_MODE_ACTIVE",
+                "message": "Workbook view is disabled in demo mode.",
+            }),
+        );
+    }
+    json_result(read_snapshot(state, graph_token).await)
+}
+
+/// `GET /api/workbook/status`.
+async fn workbook_status(state: &Arc<AppState>, graph_token: Option<&str>) -> Out {
+    if state.demo.is_active() {
+        return Out::json(
+            409,
+            &json!({
+                "error": "DEMO_MODE_ACTIVE",
+                "message": "Workbook status is unavailable in demo mode.",
+            }),
+        );
+    }
+    json_result(workbook_status_body(state, graph_token).await)
+}
+
+async fn workbook_status_body(
+    state: &Arc<AppState>,
+    graph_token: Option<&str>,
+) -> ApiResult<Value> {
+    if let (Some(graph), Some(token)) = (&state.graph, graph_token) {
+        let workbook = graph.reader.read_meta(token).await?;
+        return Ok(json!({
+            "source": "graph",
+            "workbook": workbook,
+            "fetchedAt": iso_millis((state.clock)()),
+        }));
+    }
+    let snapshot = read_dump_snapshot(state).await?;
+    let workbook = snapshot.get("workbook").cloned().unwrap_or(Value::Null);
+    let fetched_at = workbook.get("fetchedAt").cloned().unwrap_or(Value::Null);
+    Ok(json!({"source": "dump", "workbook": workbook, "fetchedAt": fetched_at}))
+}
+
+async fn read_snapshot(state: &Arc<AppState>, graph_token: Option<&str>) -> ApiResult<Value> {
+    match (&state.graph, graph_token) {
+        (Some(graph), Some(token)) => graph.reader.read_snapshot(token).await,
+        _ => read_dump_snapshot(state).await,
+    }
+}
+
+async fn read_dump_snapshot(state: &Arc<AppState>) -> ApiResult<Value> {
+    let state = state.clone();
+    run_blocking(move || state.dump_reader.read_latest_snapshot()).await
 }
 
 /// What is left once no route claimed the request: the SPA (not ported yet) or the `404` page.
@@ -498,6 +583,7 @@ mod tests {
     use super::*;
     use crate::clock::fixed_clock;
     use crate::config::load_config;
+    use crate::testkit::{MockResponse, MockServer, Recorded};
     use std::collections::HashMap;
     use tokio::sync::oneshot;
 
@@ -894,7 +980,7 @@ mod tests {
     #[tokio::test]
     async fn unported_routes_answer_501_never_success() {
         let server = TestServer::start(&[]).await;
-        for path in ["/api/esop", "/api/esop/status", "/api/expenses"] {
+        for path in ["/api/esop", "/api/esop/status"] {
             let res = server.get(path).await;
             assert_eq!(res.status(), 501, "{path}");
             let body: Value = res.json().await.unwrap();
@@ -908,6 +994,287 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), 501);
+    }
+
+    fn synthetic_dump() -> String {
+        json!({
+            "workbook": {
+                "name": "synthetic.xlsx",
+                "worksheet": "Sheet1",
+                "lastModifiedDateTime": "2026-01-02T03:04:05.000Z"
+            },
+            "usedRange": {
+                "address": "Sheet1!A1:F4",
+                "rowCount": 4,
+                "columnCount": 6,
+                "values": [
+                    ["source", "day", "description", "10-Jan-26", "10-Feb-26", "10-Mar-26"],
+                    ["", "", "счет", 10000, 9987.75, 9975.5],
+                    ["", 12, "Synthetic bill", -12.25, -12.25, ""],
+                    ["sample-card", 31, "Synthetic income", "", 25.5, 0]
+                ]
+            }
+        })
+        .to_string()
+    }
+
+    fn write_dump(server: &TestServer, name: &str, text: &str) {
+        let dir = server.dir.path().join("dumps");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+
+    async fn json_of(res: reqwest::Response) -> Value {
+        res.json().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn expenses_and_workbook_status_read_the_newest_dump_file() {
+        let server = TestServer::start(&[]).await;
+        write_dump(&server, "dump-2026-01-01.json", "{invalid");
+        write_dump(&server, "dump-2026-02-01.json", &synthetic_dump());
+        write_dump(&server, "notes.json", "{invalid");
+
+        let res = server.get("/api/expenses").await;
+        assert_eq!(res.status(), 200);
+        assert_cors(&res);
+        assert_no_store(&res);
+        let snapshot = json_of(res).await;
+        assert_eq!(snapshot["workbook"]["name"], "synthetic.xlsx");
+        assert_eq!(snapshot["workbook"]["range"], "Sheet1!A1:F4");
+        assert_eq!(
+            snapshot["workbook"]["fetchedAt"],
+            "2026-11-27T12:00:00.000Z"
+        );
+
+        let status = server.get("/api/workbook/status").await;
+        assert_eq!(status.status(), 200);
+        let body = json_of(status).await;
+        assert_eq!(body["source"], "dump");
+        assert_eq!(body["workbook"]["name"], "synthetic.xlsx");
+        assert_eq!(body["fetchedAt"], "2026-11-27T12:00:00.000Z");
+        assert_eq!(
+            body.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["source", "workbook", "fetchedAt"]
+        );
+
+        let head = server
+            .client
+            .head(server.url("/api/expenses"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), 200);
+        assert!(head.bytes().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_dump_file_the_workbook_routes_are_a_503() {
+        let server = TestServer::start(&[]).await;
+        for path in ["/api/expenses", "/api/workbook/status"] {
+            let res = server.get(path).await;
+            assert_eq!(res.status(), 503, "{path}");
+            let body = json_of(res).await;
+            assert_eq!(body["error"], "NO_DUMP_FOUND", "{path}");
+            let dumps_dir = server.dir.path().join("dumps");
+            assert_eq!(
+                body["message"],
+                format!(
+                    "No dump file found in {}. Run `npm run dump` first.",
+                    dumps_dir.display()
+                ),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_dump_is_a_500_with_the_parse_message() {
+        let server = TestServer::start(&[]).await;
+        write_dump(&server, "dump-1.json", "{invalid");
+        for path in ["/api/expenses", "/api/workbook/status"] {
+            let res = server.get(path).await;
+            assert_eq!(res.status(), 500, "{path}");
+            let body = json_of(res).await;
+            assert_eq!(
+                body,
+                json!({
+                    "error": "INTERNAL_ERROR",
+                    "message": "Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+                }),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workbook_views_are_disabled_in_demo_mode() {
+        let server = TestServer::start(&[]).await;
+        write_dump(&server, "dump-1.json", &synthetic_dump());
+        let enabled = server
+            .client
+            .post(server.url("/api/demo"))
+            .header("origin", ORIGIN)
+            .json(&json!({"enabled": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(enabled.status(), 200);
+
+        let res = server.get("/api/expenses").await;
+        assert_eq!(res.status(), 409);
+        assert_eq!(
+            json_of(res).await,
+            json!({
+                "error": "DEMO_MODE_ACTIVE",
+                "message": "Workbook view is disabled in demo mode."
+            })
+        );
+        let res = server.get("/api/workbook/status").await;
+        assert_eq!(res.status(), 409);
+        assert_eq!(
+            json_of(res).await,
+            json!({
+                "error": "DEMO_MODE_ACTIVE",
+                "message": "Workbook status is unavailable in demo mode."
+            })
+        );
+    }
+
+    fn graph_workbook_script(request: &Recorded) -> MockResponse {
+        let path = request.path().to_string();
+        if path.contains("/shares/") {
+            return MockResponse::json(
+                200,
+                json!({
+                    "id": "item-1",
+                    "name": "synthetic.xlsx",
+                    "parentReference": {"driveId": "drive-1"},
+                    "lastModifiedDateTime": "2026-01-02T03:04:05.000Z",
+                    "webUrl": "https://example.invalid/synthetic"
+                }),
+            );
+        }
+        if path.ends_with("/usedRange") {
+            return MockResponse::json(
+                200,
+                serde_json::from_str::<Value>(&synthetic_dump()).unwrap()["usedRange"].clone(),
+            );
+        }
+        MockResponse::status(404)
+    }
+
+    async fn graph_server(mock: &MockServer) -> TestServer {
+        TestServer::start(&[
+            ("EXPENSES_SOURCE", "graph"),
+            ("MICROSOFT_CLIENT_ID", CLIENT_ID),
+            ("GRAPH_BASE_URL", mock.origin.as_str()),
+            ("GRAPH_TIMEOUT_MS", "2000"),
+            ("ONEDRIVE_WORKBOOK_URL", "https://onedrive.example/shared"),
+            ("WORKSHEET_NAME", "Sheet1"),
+        ])
+        .await
+    }
+
+    #[tokio::test]
+    async fn graph_mode_reads_the_workbook_with_the_callers_token() {
+        let mock = MockServer::start(graph_workbook_script).await;
+        let server = graph_server(&mock).await;
+
+        let res = server
+            .client
+            .get(server.url("/api/expenses"))
+            .header("x-ms-graph-token", "caller-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let snapshot = json_of(res).await;
+        assert_eq!(snapshot["workbook"]["name"], "synthetic.xlsx");
+        assert_eq!(snapshot["workbook"]["worksheet"], "Sheet1");
+
+        let res = server
+            .client
+            .get(server.url("/api/workbook/status"))
+            .header("x-ms-graph-token", "caller-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let body = json_of(res).await;
+        assert_eq!(body["source"], "graph");
+        assert_eq!(
+            body["workbook"],
+            json!({
+                "driveId": "drive-1",
+                "itemId": "item-1",
+                "name": "synthetic.xlsx",
+                "lastModifiedDateTime": "2026-01-02T03:04:05.000Z",
+                "webUrl": "https://example.invalid/synthetic"
+            })
+        );
+        assert_eq!(body["fetchedAt"], "2026-11-27T12:00:00.000Z");
+
+        let requests = mock.requests();
+        assert!(!requests.is_empty());
+        for request in &requests {
+            assert_eq!(request.method, "GET");
+            assert_eq!(
+                request.header("authorization").as_deref(),
+                Some("Bearer caller-token"),
+                "{}",
+                request.path_and_query
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_failures_are_mapped_like_the_error_handler() {
+        let mock = MockServer::start(|_| {
+            MockResponse::json(
+                403,
+                json!({"error": {"code": "accessDenied", "message": "synthetic"}}),
+            )
+        })
+        .await;
+        let server = graph_server(&mock).await;
+        let res = server
+            .client
+            .get(server.url("/api/expenses"))
+            .header("x-ms-graph-token", "caller-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403);
+        let body = json_of(res).await;
+        assert_eq!(body["error"], "accessDenied");
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Microsoft Graph denied access (accessDenied)."));
+    }
+
+    #[tokio::test]
+    async fn case_and_slash_variants_skip_the_graph_gate_and_read_the_dump() {
+        let mock = MockServer::start(graph_workbook_script).await;
+        let server = graph_server(&mock).await;
+        write_dump(&server, "dump-1.json", &synthetic_dump());
+        for path in ["/api/Expenses", "/api/expenses/", "/api/Workbook/status"] {
+            let res = server
+                .client
+                .get(server.url(path))
+                .header("x-ms-graph-token", "caller-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200, "{path}");
+            let body = json_of(res).await;
+            let name = body["workbook"]["name"].as_str();
+            assert_eq!(name, Some("synthetic.xlsx"), "{path}");
+        }
+        // Without a token the gate does not fire for these spellings either.
+        assert_eq!(server.get("/api/Expenses").await.status(), 200);
+        assert!(mock.requests().is_empty(), "Graph must not be called");
     }
 
     #[tokio::test]
