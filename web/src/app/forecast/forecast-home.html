@@ -481,9 +481,16 @@
                 <span class="charge-desc">{{ displayDesc(item.description) }}</span>
                 @if (item.progress; as p) {
                   <span class="charge-installment">
-                    <span class="payment-progress" [title]="p.paid + ' of ' + p.total + ' payments'">
-                      <span class="material-symbols-outlined" aria-hidden="true">event_repeat</span>
+                    <span class="payment-progress"
+                          [class.payment-progress--final]="p.total > 0 && p.paid === p.total"
+                          [title]="p.paid + ' of ' + p.total + ' payments'">
+                      <span class="material-symbols-outlined" aria-hidden="true">
+                        {{ p.total > 0 && p.paid === p.total ? 'flag' : 'event_repeat' }}
+                      </span>
                       {{ p.paid }}/{{ p.total }}
+                      @if (p.total > 0 && p.paid === p.total) {
+                        <span>Final installment</span>
+                      }
                     </span>
                     @if (item.fullPrice; as fp) {
                       <span class="full-price" [title]="'Full price ' + fmt(fp)">
@@ -543,9 +550,16 @@
                     <span class="charge-desc">{{ displayDesc(sub.description) }}</span>
                     @if (sub.progress; as p) {
                       <span class="charge-installment">
-                        <span class="payment-progress" [title]="p.paid + ' of ' + p.total + ' payments'">
-                          <span class="material-symbols-outlined" aria-hidden="true">event_repeat</span>
+                        <span class="payment-progress"
+                              [class.payment-progress--final]="p.total > 0 && p.paid === p.total"
+                              [title]="p.paid + ' of ' + p.total + ' payments'">
+                          <span class="material-symbols-outlined" aria-hidden="true">
+                            {{ p.total > 0 && p.paid === p.total ? 'flag' : 'event_repeat' }}
+                          </span>
                           {{ p.paid }}/{{ p.total }}
+                          @if (p.total > 0 && p.paid === p.total) {
+                            <span>Final installment</span>
+                          }
                         </span>
                         @if (sub.fullPrice; as fp) {
                           <span class="full-price" [title]="'Full price ' + fmt(fp)">

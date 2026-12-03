@@ -77,6 +77,9 @@ A **DEMO MODE** badge appears in the header while it's on. The toggle
 state persists across restarts in `data/demo-mode.json`; demo edits
 themselves live in memory only.
 
+In the forecast timeline, the last payment of a fixed-term schedule is highlighted
+with a **Final installment** badge, including charges inside expanded credit-card bills.
+
 In **graph mode**, the API exposes `GET /api/config` (clientId, authority,
 scopes) which the Angular app fetches at bootstrap to initialize MSAL.js
 (auth-code + PKCE). Every `/api/*` request from the browser carries a

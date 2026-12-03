@@ -778,6 +778,14 @@
 }
 .charge-installment .material-symbols-outlined { font-size: 14px; }
 
+.payment-progress--final {
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  background: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+  font-weight: 600;
+}
+
 /* Installment details sit under the description, away from the bill amount. */
 .charge-installment {
   grid-column: 2;
