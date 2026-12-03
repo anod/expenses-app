@@ -176,6 +176,11 @@ share one compact row; tapping a pill expands its details, and tapping again
 collapses them. Only one group is open at a time. Switching groups cancels unsaved
 snapshot edits. Use **Disable** in the budget editor to remove the allowance.
 Timeline filters use a single compact text-only row on mobile.
+Expanded credit-card bills keep installment progress and full price beneath each
+description, with icons and a matching start edge. Any saved card balance not
+explained by itemized charges appears separately as **Unitemized card balance**.
+This remainder is already included in
+the bill total; it is not an extra transaction or a live import from Excel.
 Compact mobile savings-pot cards show today's saved balance, not the end-of-horizon
 projection. Desktop cards show both amounts with their labels.
 

@@ -53,6 +53,46 @@ const ccBillOn = (items: readonly ChargeItem[], date: string): ChargeItem => {
 };
 
 describe('forecast timeline', () => {
+  it.each([
+    { debit: 300, amounts: [], remainder: -300 },
+    { debit: 300.31, amounts: [-100.1], remainder: -200.21 },
+    { debit: 300, amounts: [-400], remainder: 100 },
+    { debit: 300, amounts: [-300], remainder: 0 },
+  ])('separates the unitemized balance from real charges (%j)', ({ debit, amounts, remainder }) => {
+    const ledger = amounts.map((amount, index) => ({
+      ...persistedCharge,
+      id: `charge-${index}`,
+      amount,
+    }));
+    const cards = [{ ...creditCard, currentDebit: debit }];
+    const result = forecast({
+      persisted: ledger,
+      templates: [],
+      account: { bankBalance: 10_000, asOf: '2026-05-30' },
+      cards,
+      settings,
+      today: '2026-05-30',
+    });
+    const timeline = buildForecastTimeline({
+      forecast: result, threshold: settings.threshold, filter: 'all',
+      ledger, templates: [], cards, todayIso: '2026-05-30',
+    }).filter((item): item is ChargeItem => item.kind === 'charge');
+    const bill = ccBillOn(timeline, '2026-06-02');
+
+    expect(bill.description).toBe('Visa bill');
+    expect(bill.amount).toBe(-debit);
+    expect(bill.billedEntries?.map((row) => row.amount)).toEqual(amounts);
+    if (remainder === 0) {
+      expect(bill).not.toHaveProperty('unitemizedAmount');
+    } else {
+      expect(bill.unitemizedAmount).toBe(remainder);
+    }
+    expect(
+      bill.billedEntries!.reduce((sum, row) => sum + row.amount, 0) +
+        (bill.unitemizedAmount ?? 0),
+    ).toBeCloseTo(bill.amount, 2);
+  });
+
   it('shows pre-budget and final anchor balances without deducting the allowance twice', () => {
     const input = {
       templates: [],
@@ -138,6 +178,7 @@ describe('forecast timeline', () => {
 
     const currentBill = ccBillOn(timeline, '2026-06-02');
     expect(currentBill.amount).toBe(-300);
+    expect(currentBill).not.toHaveProperty('unitemizedAmount');
     expect(currentBill.billedEntries).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -302,16 +343,13 @@ describe('forecast timeline', () => {
     expect(
       openingBill.billedEntries?.find((r) => r.description === 'Water'),
     ).not.toHaveProperty('past');
-    // Opening balance sub-row = currentDebit minus the accounted installment.
-    expect(openingBill.billedEntries).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          description: 'Opening balance (from Excel snapshot)',
-          amount: -100,
-          past: true,
-        }),
-      ]),
-    );
+    // The unexplained snapshot remainder is a bill note, not a synthetic charge.
+    expect(openingBill.unitemizedAmount).toBe(-100);
+    expect(openingBill.billedEntries).toHaveLength(2);
+    expect(
+      openingBill.billedEntries!.reduce((sum, row) => sum + row.amount, 0) +
+        openingBill.unitemizedAmount!,
+    ).toBe(openingBill.amount);
   });
 
   it('past opening bill: a post-asOf installment already in currentDebit is accounted, not double-added', () => {
@@ -361,13 +399,10 @@ describe('forecast timeline', () => {
           past: true,
           recurringId: 'installment-tv',
         }),
-        expect.objectContaining({
-          description: 'Opening balance (from Excel snapshot)',
-          amount: -100,
-          past: true,
-        }),
       ]),
     );
+    expect(pastBill.unitemizedAmount).toBe(-100);
+    expect(pastBill.billedEntries).toHaveLength(1);
   });
 
   it('does not show skipped installments in current or next cc bill breakdowns', () => {

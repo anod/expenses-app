@@ -482,13 +482,15 @@
                 @if (item.progress; as p) {
                   <span class="charge-installment">
                     <span class="payment-progress" [title]="p.paid + ' of ' + p.total + ' payments'">
+                      <span class="material-symbols-outlined" aria-hidden="true">event_repeat</span>
                       {{ p.paid }}/{{ p.total }}
                     </span>
-                    <span class="full-price">
-                      @if (item.fullPrice; as fp) {
-                        <span [title]="'Full price ' + fmt(fp)">of {{ fmt(fp) }}</span>
-                      }
-                    </span>
+                    @if (item.fullPrice; as fp) {
+                      <span class="full-price" [title]="'Full price ' + fmt(fp)">
+                        <span class="material-symbols-outlined" aria-hidden="true">receipt_long</span>
+                        Total {{ fmt(fp) }}
+                      </span>
+                    }
                   </span>
                 }
               </div>
@@ -542,13 +544,15 @@
                     @if (sub.progress; as p) {
                       <span class="charge-installment">
                         <span class="payment-progress" [title]="p.paid + ' of ' + p.total + ' payments'">
+                          <span class="material-symbols-outlined" aria-hidden="true">event_repeat</span>
                           {{ p.paid }}/{{ p.total }}
                         </span>
-                        <span class="full-price">
-                          @if (sub.fullPrice; as fp) {
-                            <span [title]="'Full price ' + fmt(fp)">of {{ fmt(fp) }}</span>
-                          }
-                        </span>
+                        @if (sub.fullPrice; as fp) {
+                          <span class="full-price" [title]="'Full price ' + fmt(fp)">
+                            <span class="material-symbols-outlined" aria-hidden="true">receipt_long</span>
+                            Total {{ fmt(fp) }}
+                          </span>
+                        }
                       </span>
                     }
                   </div>
@@ -566,6 +570,22 @@
                   } @else {
                     <span class="clear-btn-placeholder" aria-hidden="true"></span>
                   }
+                </li>
+              }
+              @if (item.unitemizedAmount != null) {
+                <li class="timeline-charge timeline-charge--sub bill-remainder">
+                  <span class="row-icon" aria-hidden="true">
+                    <span class="material-symbols-outlined">info</span>
+                  </span>
+                  <div>
+                    <span class="charge-desc">Unitemized card balance</span>
+                    <p class="remainder-help">
+                      Saved card balance not matched to listed charges.
+                      Already included in this bill, not an extra charge.
+                    </p>
+                  </div>
+                  <span class="charge-amount">{{ fmt(item.unitemizedAmount) }}</span>
+                  <span class="clear-btn-placeholder" aria-hidden="true"></span>
                 </li>
               }
             }

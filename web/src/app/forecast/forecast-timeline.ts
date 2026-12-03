@@ -52,6 +52,8 @@ export interface ChargeItem {
   cleared?: boolean;
   /** Individual charges aggregated into this cc-bill (chronological). */
   billedEntries?: BilledChargeRow[];
+  /** Saved card balance not explained by the itemized charges, already included in the bill. */
+  unitemizedAmount?: number;
   /** Stable key for the expand/collapse toggle of a cc-bill. */
   billKey?: string;
   /** Optional X/Y badge — set when this charge came from a fixed-term recurring template. */
@@ -180,32 +182,16 @@ export const buildForecastTimeline = ({
       }
       billed.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
       const entriesTotal = billed.reduce((sum, entry) => sum + entry.amount, 0);
-      const opening = charge.amount - entriesTotal;
-      const sub: BilledChargeRow[] = [];
-      if (Math.abs(opening) > 0.005) {
-        sub.push({
-          date,
-          description: 'Opening balance (from Excel snapshot)',
-          amount: opening,
-          past: true,
-        });
-      }
-      for (const row of billed) sub.push(row);
-      if (sub.length === 0) {
-        sub.push({
-          date,
-          description: 'No itemized charges in this cycle.',
-          amount: charge.amount,
-        });
-      }
+      const unitemizedAmount = roundCents(charge.amount - entriesTotal);
       return {
         kind: 'charge',
         date,
-        description: charge.description,
+        description: `${cardsById.get(charge.source.cardId)?.name ?? 'Credit card'} bill`,
         amount: charge.amount,
         channel: 'cc',
         cardId: charge.source.cardId,
-        billedEntries: sub,
+        billedEntries: billed,
+        ...(Math.abs(unitemizedAmount) > 0.005 ? { unitemizedAmount } : {}),
         billKey: `${date}:${charge.source.cardId}`,
       };
     }
